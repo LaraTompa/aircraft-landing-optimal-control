@@ -29,6 +29,12 @@ class LandingOptimalControlProblem:
     aircraft model, so legacy and angle-of-attack models share this builder.
     """
 
+    # Dimensionless continuation weights. The sequence always ends at zero,
+    # so the returned solution optimizes the unregularized paper objective.
+    CONTROL_HOMOTOPY_EPSILONS = (
+        0.1, 0.03, 0.01, 0.003, 0.001, 0.0003, 0.0001, 0.0
+    )
+
     def __init__(
         self,
         aircraft_model,
@@ -38,6 +44,7 @@ class LandingOptimalControlProblem:
         solver_name="ipopt",
         solver_options=None,
         transcription_method="multiple_shooting",
+        control_homotopy=False,
     ):
         self.aircraft_model = aircraft_model
         self.aircraft_state_dim = aircraft_model.STATE_DIM
@@ -96,6 +103,13 @@ class LandingOptimalControlProblem:
 
         self.solver_name = solver_name
         self.solver_options = dict(solver_options or {})
+        self.control_homotopy = bool(control_homotopy)
+        self.homotopy_history = []
+
+        if self.control_homotopy and not self.has_zeta:
+            raise ValueError(
+                "Control homotopy is available only for the minimax clearance problem."
+            )
 
         self._build()
 
@@ -156,12 +170,38 @@ class LandingOptimalControlProblem:
         }
 
         if self.has_zeta:
-            self.objectives = {
-                self.objective_names[0]: (
-                    self.minimax_definition.theta
-                    * self.X[self.STATE_INDICES["zeta"], -1]
+            minimax_objective = (
+                self.minimax_definition.theta
+                * self.X[self.STATE_INDICES["zeta"], -1]
+            )
+            if self.control_homotopy:
+                control_name = "angle_of_attack_rate"
+                control_index = self.CONTROL_INDICES[control_name]
+                bounds = self.config.control_constraints
+                u_min = bounds.angle_of_attack_rate_min
+                u_max = bounds.angle_of_attack_rate_max
+                u_scale = max(abs(float(u_min)), abs(float(u_max)))
+                if not np.isfinite(u_scale) or u_scale <= 0:
+                    raise ValueError(
+                        "Control homotopy requires a finite, nonzero angle-of-attack-rate bound."
+                    )
+                objective_scale = max(
+                    1.0,
+                    abs(float(self.minimax_definition.runway_height)),
+                    abs(float(self.config.initial_state.altitude)),
                 )
-            }
+                epsilon = self.opti.parameter()
+                # Dimensionless average effort keeps epsilon interpretable:
+                # epsilon=1 adds at most half an objective scale when |u|=u_max.
+                normalized_effort = (
+                    self.dt / (self.tf - self.t0)
+                    * ca.sum1(ca.sum2((self.U[control_index, :] / u_scale) ** 2))
+                )
+                minimax_objective += (
+                    epsilon * objective_scale * 0.5 * normalized_effort
+                )
+                self.control_homotopy_epsilon = epsilon
+            self.objectives = {self.objective_names[0]: minimax_objective}
         else:
             self.objectives = build_objectives(
                 U=self.U,
@@ -494,6 +534,32 @@ class LandingOptimalControlProblem:
     def solve(self, objective_name):
 
         self.select_objective(objective_name)
+
+        if self.control_homotopy:
+            self.homotopy_history = []
+            solution = None
+            for epsilon in self.CONTROL_HOMOTOPY_EPSILONS:
+                self.opti.set_value(self.control_homotopy_epsilon, epsilon)
+                solution = self.opti.solve()
+                stats = solution.stats()
+                objective_value = float(
+                    solution.value(self.objectives[objective_name])
+                )
+                self.homotopy_history.append({
+                    "epsilon": float(epsilon),
+                    "objective": objective_value,
+                    "iterations": int(stats.get("iter_count", 0)),
+                    "status": str(stats.get("return_status", "unknown")),
+                })
+                print(
+                    "Control homotopy: "
+                    f"epsilon={epsilon:g}, objective={objective_value:.8f}, "
+                    f"iterations={stats.get('iter_count', 0)}"
+                )
+                self.set_warm_start(
+                    solution.value(self.X), solution.value(self.U)
+                )
+            return solution
 
         return self.opti.solve()
 

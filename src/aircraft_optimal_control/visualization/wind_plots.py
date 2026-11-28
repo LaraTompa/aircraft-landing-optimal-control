@@ -44,28 +44,40 @@ def plot_wind_field(
 
     fig, ax = plt.subplots(figsize=(12, 6))
 
-    contour = ax.contourf(
-        S,
-        H,
-        W_h,
-        levels=30,
-        cmap="coolwarm",
-    )
+    has_wind = np.any(np.hypot(W_s, W_h) > 1e-12)
+    if has_wind:
+        contour = ax.contourf(
+            S,
+            H,
+            W_h,
+            levels=30,
+            cmap="coolwarm",
+        )
+        colorbar = fig.colorbar(contour, ax=ax)
+        colorbar.set_label("Vertical wind velocity [m/s]")
 
-    colorbar = fig.colorbar(contour, ax=ax)
-    colorbar.set_label("Vertical wind velocity [m/s]")
-
-    # Wind direction arrows
-    step = max(1, resolution // 15)
-
-    ax.quiver(
-        S[::step, ::step],
-        H[::step, ::step],
-        W_s[::step, ::step],
-        W_h[::step, ::step],
-        color="black",
-        alpha=0.65,
-    )
+        # Wind direction arrows
+        step = max(1, resolution // 15)
+        ax.quiver(
+            S[::step, ::step],
+            H[::step, ::step],
+            W_s[::step, ::step],
+            W_h[::step, ::step],
+            color="black",
+            alpha=0.65,
+        )
+    else:
+        ax.set_facecolor("#e8edf3")
+        ax.text(
+            0.5,
+            0.5,
+            "No wind field",
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
+            color="black",
+            bbox={"facecolor": "white", "alpha": 0.8, "edgecolor": "none"},
+        )
 
     # Aircraft trajectory
     if trajectory is not None:

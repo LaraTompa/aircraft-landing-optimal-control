@@ -26,10 +26,12 @@ experiment:
   objectives:
     - minimax_clearance
   warm_start: false
+  # Set true to solve a decreasing control-penalty homotopy, ending at epsilon=0.
+  control_homotopy: true
 
 visualization:
-  plots: false
-  wind_field: false
+  plots: true
+  wind_field: true
   animation: false
   animation_settings:
     solution: minimax_clearance
