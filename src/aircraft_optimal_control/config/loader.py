@@ -198,6 +198,7 @@ class ExperimentSettings:
     type: str
     objectives: list[str]
     warm_start: bool
+    control_homotopy: bool = False
 
 
 @dataclass(frozen=True)
@@ -928,6 +929,10 @@ def load_experiment(config_path: str | Path) -> ExperimentConfig:
 
         warm_start=bool(
             experiment_settings_data.get("warm_start", False)
+        ),
+
+        control_homotopy=bool(
+            experiment_settings_data.get("control_homotopy", False)
         ),
     )
 

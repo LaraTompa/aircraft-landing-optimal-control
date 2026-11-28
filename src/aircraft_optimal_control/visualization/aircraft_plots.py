@@ -27,6 +27,10 @@ def plot_solution(
 
     X = np.asarray(solution["X"])
     U = np.asarray(solution["U"])
+    if U.ndim == 1:
+        # CasADi returns a 1 x N Opti control matrix as shape (N,) for the
+        # paper model's single alpha-rate control. Keep the legacy 2 x N form.
+        U = U[np.newaxis, :]
     time = np.asarray(solution["time"])
     control_time = np.asarray(solution["control_time"])
 

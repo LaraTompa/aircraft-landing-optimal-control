@@ -37,6 +37,7 @@ def build_ocp(config, aircraft_model):
         solver_name=config.solver.name,
         solver_options=config.solver.options,
         transcription_method=config.transcription.method,
+        control_homotopy=config.experiment.control_homotopy,
     )
 
     return problem
@@ -69,6 +70,8 @@ def run_comparison(config, aircraft_model, results_dir=None):
 
         solution = problem.solve(objective_name)
         extracted = problem.extract_solution(solution)
+        if config.experiment.control_homotopy:
+            extracted["control_homotopy"] = list(problem.homotopy_history)
 
         results[objective_name] = extracted
 
@@ -120,6 +123,18 @@ def save_results(results, config, results_dir):
     metadata = {
         "experiment": config.name,
         "objectives": {},
+        "control_homotopy": {
+            "enabled": bool(config.experiment.control_homotopy),
+            "epsilon_schedule": (
+                list(LandingOptimalControlProblem.CONTROL_HOMOTOPY_EPSILONS)
+                if config.experiment.control_homotopy
+                else []
+            ),
+            "stages_by_objective": {
+                name: solution.get("control_homotopy", [])
+                for name, solution in results.items()
+            },
+        },
     }
 
     for objective_name, solution in results.items():
