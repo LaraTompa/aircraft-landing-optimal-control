@@ -93,4 +93,7 @@ The new dynamics use the existing wind interface unchanged. A paper-model landin
 
 ### References
 [1] Standardized Geometry Formats for Aircraft Conceptual Design and Phisics-based Aerodynamics and Structural Analysis, Liana Coellen, 2021
+
 [2] Abort Landing in the Presence of a Windshear as a Minmax Optimal Control Problem, R. Bulirsch, F. Montrone, H.J. Pesch, 1991
+
+[3] A new optimization-based approach for aircraft landing in the presence of windshear, Paweł Drag, Krystyn Styczen, 2017

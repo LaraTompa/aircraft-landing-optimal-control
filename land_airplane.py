@@ -11,14 +11,23 @@ from src.aircraft_optimal_control.models.factory import create_aircraft_model as
 from src.aircraft_optimal_control.disturbance.gaussian_downdraft import GaussianWindField
 from src.aircraft_optimal_control.disturbance.no_wind import NoWindField
 from src.aircraft_optimal_control.disturbance.paper_windshear import PaperWindshear
+from src.aircraft_optimal_control.disturbance.microburst import (
+    MicroburstWindField,
+)
 
-from src.experiments.runner import run_comparison
+from src.experiments.runner import (
+    run_comparison,
+    run_wind_homotopy,
+)
 
 
 def create_aircraft_model(config):
 
     if config.wind.type == "gaussian":
         wind_model = GaussianWindField(config.wind)
+
+    elif config.wind.type == "microburst":
+        wind_model = MicroburstWindField(config.wind)
 
     elif config.wind.type == "none":
         wind_model = NoWindField(config.wind)
@@ -41,7 +50,6 @@ def create_aircraft_model(config):
         wind_aware=config.dynamics.wind_aware,
     )
 
-
 def main():
 
     experiment_file = (
@@ -49,6 +57,7 @@ def main():
         if len(sys.argv) > 1
         else "baseline_pointmass_simple.yaml"
     )
+
     config_path = (
         PROJECT_ROOT
         / "configs"
@@ -57,17 +66,24 @@ def main():
     )
 
     config = load_experiment(config_path)
-
-    aircraft_model = create_aircraft_model(config)
-
     results_dir = PROJECT_ROOT / "results" / config.name
 
-    run_comparison(
-        config=config,
-        aircraft_model=aircraft_model,
-        results_dir=results_dir,
-    )
+    if config.experiment.type == "wind_homotopy":
+        run_wind_homotopy(
+            config=config,
+            results_dir=results_dir,
+        )
+
+    else:
+        aircraft_model = create_aircraft_model(config)
+
+        run_comparison(
+            config=config,
+            aircraft_model=aircraft_model,
+            results_dir=results_dir,
+        )
 
 
 if __name__ == "__main__":
     main()
+

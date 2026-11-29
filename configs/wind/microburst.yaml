@@ -1,0 +1,18 @@
+name: microburst
+type: microburst
+
+downdraft:
+  max_vertical_wind: 15.0
+  center:
+    horizontal_position: 1500.0
+    altitude: 150.0
+  standard_deviation:
+    horizontal_position: 400.0
+    altitude: 100.0
+
+outflow:
+  max_horizontal_wind: 12.0
+  horizontal_length_scale: 300.0
+  horizontal_extent: 600.0
+  center_altitude: 30.0
+  vertical_extent: 100.0

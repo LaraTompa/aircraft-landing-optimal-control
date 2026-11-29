@@ -84,16 +84,24 @@ class WindConfig:
     name: str
     type: str
 
+    # Existing Gaussian parameters
     max_vertical_wind: float
     horizontal_wind: float
     vertical_wind_sign: float
-
     s_center: float
     h_center: float
-
     sigma_s: float
     sigma_h: float
+
+    # Existing paper windshear parameter
     intensity: float = 1.0
+
+    # Microburst parameters
+    max_horizontal_wind: float = 0.0
+    horizontal_length_scale: float = 1.0
+    horizontal_extent: float = 1.0
+    outflow_center_altitude: float = 0.0
+    outflow_vertical_extent: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -182,10 +190,27 @@ class DynamicsConfig:
 
 
 @dataclass(frozen=True)
+class PhaseDecompositionConfig:
+    enabled: bool = False
+    boundaries_m: tuple[float, ...] = (
+        152.4, 1249.68, 1402.08
+    )
+    intervals_per_phase: tuple[int, ...] = (
+        7, 42, 6, 45
+    )
+    initial_durations: tuple[float, ...] = (
+        2.6259, 16.4783, 2.1744, 18.7214
+    )
+    minimum_phase_duration: float = 0.1
+
+
+@dataclass(frozen=True)
 class TranscriptionConfig:
     method: str
     integrator: str
-
+    phase_decomposition: PhaseDecompositionConfig = (
+        PhaseDecompositionConfig()
+    )
 
 @dataclass(frozen=True)
 class SolverConfig:
@@ -448,56 +473,118 @@ def load_point_mass_aircraft_config(
 # ============================================================
 
 def load_wind_config(data: dict) -> WindConfig:
-
     wind_type = require(data, "type", "wind")
+    name = data.get("name", wind_type)
 
     if wind_type == "gaussian":
-
         center = require(data, "center", "wind")
         std = require(data, "standard_deviation", "wind")
 
         config = WindConfig(
-            name=require(data, "name", "wind"),
+            name=name,
             type=wind_type,
-
             max_vertical_wind=float(
                 require(data, "max_vertical_wind", "wind")
             ),
-
             horizontal_wind=float(data.get("horizontal_wind", 0.0)),
-
-            vertical_wind_sign=float(
-                data.get("vertical_wind_sign", -1.0)
-            ),
-
+            vertical_wind_sign=float(data.get("vertical_wind_sign", -1.0)),
             s_center=float(
                 require(center, "horizontal_position", "wind.center")
             ),
-
             h_center=float(
                 require(center, "altitude", "wind.center")
             ),
+            sigma_s=float(
+                require(std, "horizontal_position", "wind.standard_deviation")
+            ),
+            sigma_h=float(
+                require(std, "altitude", "wind.standard_deviation")
+            ),
+        )
 
+        if config.sigma_s <= 0 or config.sigma_h <= 0:
+            raise ValueError("Gaussian wind standard deviations must be positive.")
+
+        return config
+
+    elif wind_type == "microburst":
+        downdraft = require(data, "downdraft", "wind")
+        center = require(downdraft, "center", "wind.downdraft")
+        std = require(
+            downdraft,
+            "standard_deviation",
+            "wind.downdraft",
+        )
+        outflow = require(data, "outflow", "wind")
+
+        config = WindConfig(
+            name=name,
+            type=wind_type,
+
+            # Downdraft
+            max_vertical_wind=float(
+                require(downdraft, "max_vertical_wind", "wind.downdraft")
+            ),
+            horizontal_wind=0.0,
+            vertical_wind_sign=-1.0,
+
+            s_center=float(
+                require(center, "horizontal_position", "wind.downdraft.center")
+            ),
+            h_center=float(
+                require(center, "altitude", "wind.downdraft.center")
+            ),
             sigma_s=float(
                 require(
                     std,
                     "horizontal_position",
-                    "wind.standard_deviation",
+                    "wind.downdraft.standard_deviation",
                 )
             ),
-
             sigma_h=float(
                 require(
                     std,
                     "altitude",
-                    "wind.standard_deviation",
+                    "wind.downdraft.standard_deviation",
                 )
+            ),
+
+            # Horizontal outflow
+            max_horizontal_wind=float(
+                require(outflow, "max_horizontal_wind", "wind.outflow")
+            ),
+            horizontal_length_scale=float(
+                require(outflow, "horizontal_length_scale", "wind.outflow")
+            ),
+            horizontal_extent=float(
+                require(outflow, "horizontal_extent", "wind.outflow")
+            ),
+            outflow_center_altitude=float(
+                require(outflow, "center_altitude", "wind.outflow")
+            ),
+            outflow_vertical_extent=float(
+                require(outflow, "vertical_extent", "wind.outflow")
             ),
         )
 
         if config.sigma_s <= 0 or config.sigma_h <= 0:
             raise ValueError(
-                "Gaussian wind standard deviations must be positive."
+                "Microburst downdraft standard deviations must be positive."
+            )
+
+        if config.horizontal_length_scale <= 0:
+            raise ValueError(
+                "Microburst horizontal length scale must be positive."
+            )
+
+        if config.horizontal_extent <= 0:
+            raise ValueError(
+                "Microburst horizontal extent must be positive."
+            )
+
+        if config.outflow_vertical_extent <= 0:
+            raise ValueError(
+                "Microburst outflow vertical extent must be positive."
             )
 
         if config.max_vertical_wind < 0:
@@ -505,16 +592,16 @@ def load_wind_config(data: dict) -> WindConfig:
                 "Maximum vertical wind magnitude must be non-negative."
             )
 
-        if abs(config.vertical_wind_sign) != 1:
+        if config.max_horizontal_wind < 0:
             raise ValueError(
-                "vertical_wind_sign must be either -1 or +1."
+                "Maximum horizontal wind magnitude must be non-negative."
             )
 
         return config
 
     elif wind_type == "paper_windshear":
         return WindConfig(
-            name=data.get("name", "paper_windshear"),
+            name=name,
             type=wind_type,
             max_vertical_wind=0.0,
             horizontal_wind=0.0,
@@ -527,27 +614,20 @@ def load_wind_config(data: dict) -> WindConfig:
         )
 
     elif wind_type == "none":
-
         return WindConfig(
-            name=data.get("name", "no_wind"),
+            name=name,
             type=wind_type,
-
             max_vertical_wind=0.0,
             horizontal_wind=0.0,
             vertical_wind_sign=-1.0,
-
             s_center=0.0,
             h_center=0.0,
-
             sigma_s=1.0,
             sigma_h=1.0,
         )
 
     else:
-        raise ValueError(
-            f"Unsupported wind type: '{wind_type}'"
-        )
-
+        raise ValueError(f"Unsupported wind type: '{wind_type}'")
 
 # ============================================================
 # 5. Problem configuration
@@ -869,20 +949,50 @@ def load_experiment(config_path: str | Path) -> ExperimentConfig:
     # Transcription
     # --------------------------------------------------------
 
+    
     transcription_data = require(
         experiment_data,
         "transcription",
         "experiment",
     )
 
+    phase_data = transcription_data.get(
+        "phase_decomposition", {}
+    ) or {}
+
+    phase_decomposition = PhaseDecompositionConfig(
+        enabled=bool(phase_data.get("enabled", False)),
+        boundaries_m=tuple(
+            float(v) for v in phase_data.get(
+                "boundaries_m",
+                (152.4, 1249.68, 1402.08),
+            )
+        ),
+        intervals_per_phase=tuple(
+            int(v) for v in phase_data.get(
+                "intervals_per_phase",
+                (7, 42, 6, 45),
+            )
+        ),
+        initial_durations=tuple(
+            float(v) for v in phase_data.get(
+                "initial_durations",
+                (2.6259, 16.4783, 2.1744, 18.7214),
+            )
+        ),
+        minimum_phase_duration=float(
+            phase_data.get("minimum_phase_duration", 0.1)
+        ),
+    )
+
     transcription = TranscriptionConfig(
         method=str(
             require(transcription_data, "method", "transcription")
         ),
-
         integrator=str(
             require(transcription_data, "integrator", "transcription")
         ),
+        phase_decomposition=phase_decomposition,
     )
 
     # --------------------------------------------------------
@@ -1005,6 +1115,78 @@ def load_experiment(config_path: str | Path) -> ExperimentConfig:
         raise ValueError(
             f"Unsupported integrator: {transcription.integrator}"
         )
+
+    phase = transcription.phase_decomposition
+
+    if phase.enabled:
+        if transcription.method != "multiple_shooting":
+            raise ValueError(
+                "Phase decomposition currently requires multiple_shooting."
+            )
+
+        if len(phase.boundaries_m) != 3 or not all(
+            phase.boundaries_m[i] < phase.boundaries_m[i + 1]
+            for i in range(2)
+        ):
+            raise ValueError(
+                "Phase decomposition requires three strictly "
+                "increasing boundaries_m values."
+            )
+
+        if (
+            len(phase.intervals_per_phase) != 4
+            or any(v <= 0 for v in phase.intervals_per_phase)
+        ):
+            raise ValueError(
+                "intervals_per_phase must contain four positive integers."
+            )
+
+        if sum(phase.intervals_per_phase) != problem.time.intervals:
+            raise ValueError(
+                "The sum of intervals_per_phase must equal "
+                "problem.time.intervals."
+            )
+
+        if (
+            len(phase.initial_durations) != 4
+            or any(v <= 0 for v in phase.initial_durations)
+        ):
+            raise ValueError(
+                "initial_durations must contain four positive values."
+            )
+
+        if not math.isclose(
+            sum(phase.initial_durations),
+            problem.time.final - problem.time.initial,
+            rel_tol=0.0,
+            abs_tol=1e-6,
+        ):
+            raise ValueError(
+                "initial_durations must sum to the configured time horizon."
+            )
+
+        if (
+            phase.minimum_phase_duration <= 0
+            or any(
+                v <= phase.minimum_phase_duration
+                for v in phase.initial_durations
+            )
+        ):
+            raise ValueError(
+                "Each initial phase duration must exceed "
+                "minimum_phase_duration > 0."
+            )
+
+        if experiment_settings.control_homotopy:
+            raise ValueError(
+                "Disable control_homotopy when testing phase decomposition."
+            )
+
+        if experiment_settings.objectives != ["minimax_clearance"]:
+            raise ValueError(
+                "Phase decomposition currently supports only "
+                "minimax_clearance."
+            )
 
     if solver.name.lower() != "ipopt":
         raise ValueError(

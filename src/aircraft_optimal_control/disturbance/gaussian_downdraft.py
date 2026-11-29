@@ -1,4 +1,3 @@
-
 import casadi as ca
 
 from aircraft_optimal_control.config.loader import WindConfig
