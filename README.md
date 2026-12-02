@@ -106,6 +106,21 @@ The comparison config (`configs/comparisons/*.yaml`) lists the experiments to co
 
 After the last touch point (t ≈ 26 s) the minimax cost is flat, so the tail is non-unique. The Boeing experiments set `experiment.tail_regularization` (`start_time`, `weight` in metres) to add a tiny cost on `α_max − α` there, which selects the paper's structure (α = α_max, then a maximum-rate ramp-down to meet γ_f).
 
+### Two-scenario robust problem and validation
+
+`python land_airplane.py two_scenario_minimax.yaml` solves two copies of the point-mass dynamics (wind `paper_windshear.yaml` with ν=1.0 and `paper_windshear_nu0_9.yaml` with ν=0.9). Both start from the same initial state and share one control u(t). It maximises min_t (h₁+h₂) subject to hᵢ ≥ 0.9·h₀, where h₀ = 114.449 m is the worst-case altitude of the single-scenario minimax run `baseline_pointmass.yaml`, read from its `metadata.json`. Run that baseline first. The single-scenario experiments are unchanged.
+
+| Experiment | Mesh | Result |
+|---|---|---|
+| `two_scenario_minimax.yaml` | 100 intervals | min(h₁+h₂) = 249.2828 m |
+| `two_scenario_minimax_n200.yaml` | 200 intervals | 249.3115 m (+0.012 %) |
+| `microburst_pointmass.yaml` | 100 intervals | minimax clearance 124.02875 m |
+| `microburst_pointmass_n200.yaml` | 200 intervals | 124.02878 m (+2e-5 %) |
+
+Refining the mesh barely changes the objective, so the 100-interval results are mesh-converged.
+
+`python scripts/check_wind_derivatives.py` compares the analytical `material_acceleration` of the microburst and `PaperWindshear` models with central finite differences of `velocity` (500 random points each, windshear breakpoints excluded). The maximum absolute errors are 3e-10 and 4e-10 m/s² (relative 8e-10 and 5e-8), so the analytical derivatives are correct. Output: `results/wind_derivative_check/summary.json`.
+
 ### Dependencies
 | Package | Purpose |
 |---|---|
