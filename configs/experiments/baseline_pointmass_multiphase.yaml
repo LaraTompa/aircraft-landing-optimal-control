@@ -1,0 +1,46 @@
+# Five-phase spatial transcription of the B–M–P minimax abort-landing OCP.
+# The Airbus point-mass dynamics and paper wind profile are unchanged.
+name: baseline_pointmass_paper_minimax_multiphase
+
+aircraft: ../aircraft/airbus_point_mass.yaml
+wind: ../wind/paper_windshear.yaml
+problem: ../problems/abort_landing_minimax.yaml
+
+dynamics:
+  model: point_mass
+  wind_aware: true
+
+transcription:
+  method: multiple_shooting
+  integrator: RK4
+  phase_decomposition:
+    enabled: true
+    boundaries_m: [152.4, 701.04, 1249.68, 1402.08]
+    intervals_per_phase: [7, 21, 21, 6, 45]
+    initial_durations: [2.6259, 8.23915, 8.23915, 2.1744, 18.7214]
+    minimum_phase_duration: 0.1
+
+solver:
+  name: ipopt
+  options:
+    expand: true
+    max_iter: 3000
+    tol: 1.0e-7
+    print_level: 5
+
+experiment:
+  type: minimax_optimal_control
+  objectives:
+    - minimax_clearance
+  warm_start: false
+  # Set true to solve a decreasing control-penalty homotopy, ending at epsilon=0.
+  control_homotopy: false
+
+visualization:
+  plots: true
+  wind_field: true
+  animation: false
+  animation_settings:
+    solution: minimax_clearance
+    playback_speed: 5.0
+    interval: 30

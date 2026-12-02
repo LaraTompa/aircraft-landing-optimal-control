@@ -1,4 +1,3 @@
-
 import casadi as ca
 
 from aircraft_optimal_control.config.loader import WindConfig
@@ -18,8 +17,8 @@ class GaussianWindField(WindField):
 
         # Gaussian spatial profile
         exponent = (
-            -((s - cfg.s_center) / cfg.sigma_s) ** 2
-            -((h - cfg.h_center) / cfg.sigma_h) ** 2
+            -0.5 * ((s - cfg.s_center) / cfg.sigma_s) ** 2
+            -0.5 * ((h - cfg.h_center) / cfg.sigma_h) ** 2
         )
 
         w_h = (
@@ -41,12 +40,12 @@ class GaussianWindField(WindField):
 
         # Spatial derivatives of the vertical wind
         dw_h_ds = (
-            -2.0 * (s - cfg.s_center) / cfg.sigma_s**2
+            -(s - cfg.s_center) / cfg.sigma_s**2
             * w_h
         )
 
         dw_h_dh = (
-            -2.0 * (h - cfg.h_center) / cfg.sigma_h**2
+            -(h - cfg.h_center) / cfg.sigma_h**2
             * w_h
         )
 

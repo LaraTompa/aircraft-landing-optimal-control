@@ -1,0 +1,38 @@
+name: microburst_pointmass
+
+aircraft: ../aircraft/airbus_point_mass.yaml
+wind: ../wind/microburst.yaml
+problem: ../problems/abort_landing_minimax.yaml
+
+dynamics:
+  model: point_mass
+  wind_aware: true
+
+transcription:
+  method: multiple_shooting
+  integrator: RK4
+
+solver:
+  name: ipopt
+  options:
+    expand: true
+    max_iter: 3000
+    tol: 1.0e-7
+    print_level: 5
+
+experiment:
+  type: minimax_optimal_control
+  objectives:
+    - minimax_clearance
+  warm_start: true
+  # Set true to solve a decreasing control-penalty homotopy, ending at epsilon=0.
+  control_homotopy: true
+
+visualization:
+  plots: true
+  wind_field: true
+  animation: false
+  animation_settings:
+    solution: minimax_clearance
+    playback_speed: 5.0
+    interval: 30

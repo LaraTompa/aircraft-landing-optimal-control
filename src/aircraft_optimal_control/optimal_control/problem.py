@@ -45,7 +45,10 @@ class LandingOptimalControlProblem:
         solver_options=None,
         transcription_method="multiple_shooting",
         control_homotopy=False,
+        phase_decomposition=None,
+        tail_regularization=None,
     ):
+        self.tail_regularization = tail_regularization
         self.aircraft_model = aircraft_model
         self.aircraft_state_dim = aircraft_model.STATE_DIM
         self.STATE_INDICES = dict(aircraft_model.STATE_INDICES)
@@ -104,7 +107,18 @@ class LandingOptimalControlProblem:
         self.solver_name = solver_name
         self.solver_options = dict(solver_options or {})
         self.control_homotopy = bool(control_homotopy)
+        self.phase_decomposition = phase_decomposition
+        self.phase_enabled = bool(
+            phase_decomposition is not None and phase_decomposition.enabled
+        )
         self.homotopy_history = []
+        if self.phase_enabled:
+            if not self.has_zeta:
+                raise ValueError("Phase decomposition currently supports minimax_clearance only.")
+            if self.transcription_method != "multiple_shooting":
+                raise ValueError("Phase decomposition requires multiple_shooting.")
+            if self.control_homotopy:
+                raise ValueError("Disable control_homotopy for phase-decomposition experiments.")
 
         if self.control_homotopy and not self.has_zeta:
             raise ValueError(
@@ -131,22 +145,39 @@ class LandingOptimalControlProblem:
         self.X = self.opti.variable(self.state_dim, self.N + 1)
         self.U = self.opti.variable(self.aircraft_model.CONTROL_DIM, self.N)
 
+        if self.phase_enabled:
+            self._build_phase_time_grid()
+        else:
+            self.interval_dt = [self.dt] * self.N
+            self.interval_start_times = [self.t0 + k * self.dt for k in range(self.N)]
+            self.time_nodes = [self.t0 + k * self.dt for k in range(self.N + 1)]
+
         # ----------------------------------------------------
         # Dynamic constraints
         # ----------------------------------------------------
 
         if self.transcription_method == "multiple_shooting":
-
-            add_multiple_shooting_constraints(
-                opti=self.opti,
-                X=self.X,
-                U=self.U,
-                dynamics=self._dynamics,
-                integrator=self.integrator,
-                dt=self.dt,
-                N=self.N,
-                t0=self.t0,
-            )
+            if self.phase_enabled:
+                for k in range(self.N):
+                    x_next = self.integrator(
+                        self._dynamics,
+                        self.X[:, k],
+                        self.U[:, k],
+                        self.interval_start_times[k],
+                        self.interval_dt[k],
+                    )
+                    self.opti.subject_to(self.X[:, k + 1] == x_next)
+            else:
+                add_multiple_shooting_constraints(
+                    opti=self.opti,
+                    X=self.X,
+                    U=self.U,
+                    dynamics=self._dynamics,
+                    integrator=self.integrator,
+                    dt=self.dt,
+                    N=self.N,
+                    t0=self.t0,
+                )
 
         elif self.transcription_method == "collocation":
 
@@ -201,6 +232,8 @@ class LandingOptimalControlProblem:
                     epsilon * objective_scale * 0.5 * normalized_effort
                 )
                 self.control_homotopy_epsilon = epsilon
+            if self.tail_regularization:
+                minimax_objective += self._tail_regularization_term()
             self.objectives = {self.objective_names[0]: minimax_objective}
         else:
             self.objectives = build_objectives(
@@ -209,6 +242,7 @@ class LandingOptimalControlProblem:
                 objective_definitions=selected_definitions,
                 control_indices=self.CONTROL_INDICES,
             )
+
 
         # ----------------------------------------------------
         # Boundary, state and control constraints
@@ -256,7 +290,10 @@ class LandingOptimalControlProblem:
             }
         else:
             control_bounds = {
-                "thrust": (control_constraints.thrust_min, control_constraints.thrust_max),
+                "thrust": (
+                    control_constraints.thrust_min,
+                    control_constraints.thrust_max,
+                ),
                 "lift_coefficient": (
                     control_constraints.lift_coefficient_min,
                     control_constraints.lift_coefficient_max,
@@ -290,7 +327,9 @@ class LandingOptimalControlProblem:
         # ----------------------------------------------------
 
         if len(self.objective_names) == 1:
-            self.opti.minimize(self.objectives[self.objective_names[0]])
+            self.opti.minimize(
+                self.objectives[self.objective_names[0]]
+            )
         else:
             self.alpha = self.opti.parameter()
             first_objective = self.objectives[self.objective_names[0]]
@@ -315,6 +354,84 @@ class LandingOptimalControlProblem:
             self.solver_name,
             self.solver_options,
         )
+
+    def _tail_regularization_term(self):
+        """Tie-break for the tail after the last touch point.
+
+        The minimax cost is flat there, so the tail is non-unique. A small linear cost on
+        (alpha_max - alpha) selects the paper's structure: alpha stays at alpha_max as long
+        as the final flight-path-angle condition allows, then decreases at the maximum rate.
+        Tail intervals are chosen from the nominal mesh times.
+        """
+        if "angle_of_attack" not in self.STATE_INDICES:
+            raise ValueError("tail_regularization requires an angle-of-attack state.")
+        alpha_max = self.config.state_constraints.angle_of_attack_max
+        if alpha_max is None:
+            alpha_max = self.aircraft_model.aircraft.aerodynamics.alpha_max
+        alpha_index = self.STATE_INDICES["angle_of_attack"]
+        start_time = self.tail_regularization["start_time"]
+        weight = self.tail_regularization["weight"]
+
+        if self.phase_enabled:
+            nominal_dt = []
+            for count, duration in zip(
+                self.phase_decomposition.intervals_per_phase,
+                self.phase_decomposition.initial_durations,
+            ):
+                nominal_dt += [duration / count] * count
+        else:
+            nominal_dt = [self.dt] * self.N
+        nominal_start = self.t0 + np.concatenate(([0.0], np.cumsum(nominal_dt)[:-1]))
+
+        total = 0
+        for k in range(self.N):
+            if nominal_start[k] >= start_time:
+                total += self.interval_dt[k] * (alpha_max - self.X[alpha_index, k])
+        return weight * total / (alpha_max * (self.tf - self.t0))
+
+    def _build_phase_time_grid(self):
+        """Create free phase durations and a global-time mesh."""
+        phase = self.phase_decomposition
+        counts = tuple(phase.intervals_per_phase)
+        self.phase_durations = self.opti.variable(len(counts))
+        self.opti.subject_to(
+            ca.sum1(self.phase_durations) == self.tf - self.t0
+        )
+        self.opti.subject_to(
+            self.phase_durations >= phase.minimum_phase_duration
+        )
+        self.opti.set_initial(
+            self.phase_durations,
+            np.asarray(phase.initial_durations, dtype=float),
+        )
+
+        self.phase_node_indices = []
+        cumulative = 0
+        for count in counts:
+            cumulative += count
+            self.phase_node_indices.append(cumulative)
+
+        self.interval_dt = []
+        self.interval_start_times = []
+        self.time_nodes = [self.t0]
+        current_time = self.t0
+        interval = 0
+        for phase_index, count in enumerate(counts):
+            dt_phase = self.phase_durations[phase_index] / count
+            for _ in range(count):
+                self.interval_dt.append(dt_phase)
+                self.interval_start_times.append(current_time)
+                current_time = current_time + dt_phase
+                self.time_nodes.append(current_time)
+                interval += 1
+
+        x_index = self.STATE_INDICES["horizontal_position"]
+        for node_index, boundary in zip(
+            self.phase_node_indices, phase.boundaries_m
+        ):
+            self.opti.subject_to(
+                self.X[x_index, node_index] == boundary
+            )
 
     # ========================================================
     # State conversion
@@ -343,6 +460,7 @@ class LandingOptimalControlProblem:
         if self.has_zeta:
             return ca.vertcat(aircraft_rhs, 0.0)
         return aircraft_rhs
+
 
     # ========================================================
     # Initial guess
@@ -374,7 +492,9 @@ class LandingOptimalControlProblem:
                         x0 = xf
                     if xf is None:
                         xf = x0
-                    guess = np.linspace(float(x0), float(xf), self.N + 1)
+                    guess = np.linspace(
+                        float(x0), float(xf), self.N + 1
+                    )
 
             self.opti.set_initial(
                 self.X[i, :],
@@ -389,7 +509,10 @@ class LandingOptimalControlProblem:
             "angle_of_attack_rate": initial_guess.angle_of_attack_rate,
         }
         for name, index in self.CONTROL_INDICES.items():
-            self.opti.set_initial(self.U[index, :], guess_values[name])
+            self.opti.set_initial(
+                self.U[index, :],
+                guess_values[name],
+            )
 
     def _set_minimax_initial_guess(self):
         """Propagate the initial state under the configured control guess.
@@ -415,14 +538,26 @@ class LandingOptimalControlProblem:
         x = ca.DM(np.concatenate((x0, [0.0])))
         path = [np.asarray(x, dtype=float).reshape(-1)]
         interior_altitudes = []
-        for k in range(self.N):
+        numeric_dt = (
+            [
+                duration / count
+                for duration, count in zip(
+                    self.phase_decomposition.initial_durations,
+                    self.phase_decomposition.intervals_per_phase,
+                )
+                for _ in range(count)
+            ]
+            if self.phase_enabled else [self.dt] * self.N
+        )
+        current_time = self.t0
+        for k, dt_k in enumerate(numeric_dt):
             for j in range(1, 8):
                 interior = guess_integrator(
                     self._dynamics,
                     x,
                     control,
-                    self.t0 + k * self.dt,
-                    (j / 8.0) * self.dt,
+                    current_time,
+                    (j / 8.0) * dt_k,
                 )
                 interior_altitudes.append(
                     float(interior[self.STATE_INDICES["altitude"]])
@@ -431,9 +566,10 @@ class LandingOptimalControlProblem:
                 self._dynamics,
                 x,
                 control,
-                self.t0 + k * self.dt,
-                self.dt,
+                current_time,
+                dt_k,
             )
+            current_time += dt_k
             path.append(np.asarray(x, dtype=float).reshape(-1))
 
         path = np.asarray(path).T
@@ -441,7 +577,8 @@ class LandingOptimalControlProblem:
         zeta_index = self.STATE_INDICES["zeta"]
         zeta_guess = float(np.max(
             self.minimax_definition.runway_height - np.concatenate((
-                path[altitude_index, :], np.asarray(interior_altitudes)
+                path[altitude_index, :],
+                np.asarray(interior_altitudes),
             ))
         ))
         path[zeta_index, :] = zeta_guess
@@ -458,7 +595,8 @@ class LandingOptimalControlProblem:
         for k in range(self.N):
             x_k = self.X[:, k]
             u_k = self.U[:, k]
-            t_k = self.t0 + k * self.dt
+            t_k = self.interval_start_times[k]
+            dt_k = self.interval_dt[k]
 
             if self.transcription_method == "multiple_shooting":
                 for j in range(1, 8):
@@ -467,7 +605,7 @@ class LandingOptimalControlProblem:
                         x_k,
                         u_k,
                         t_k,
-                        (j / 8.0) * self.dt,
+                        (j / 8.0) * dt_k,
                     )
                     self.opti.subject_to(
                         runway_height
@@ -478,16 +616,18 @@ class LandingOptimalControlProblem:
             else:
                 f_k = self._dynamics(x_k, u_k, t_k)
                 f_next = self._dynamics(
-                    self.X[:, k + 1], u_k, t_k + self.dt
+                    self.X[:, k + 1],
+                    u_k,
+                    t_k + self.dt,
                 )
                 for j in range(1, 8):
                     tau = j / 8.0
                     tau2, tau3 = tau * tau, tau * tau * tau
                     sample = (
                         (2 * tau3 - 3 * tau2 + 1) * x_k
-                        + (tau3 - 2 * tau2 + tau) * self.dt * f_k
+                        + (tau3 - 2 * tau2 + tau) * dt_k * f_k
                         + (-2 * tau3 + 3 * tau2) * self.X[:, k + 1]
-                        + (tau3 - tau2) * self.dt * f_next
+                        + (tau3 - tau2) * dt_k * f_next
                     )
                     self.opti.subject_to(
                         runway_height
@@ -504,7 +644,9 @@ class LandingOptimalControlProblem:
 
         if len(self.objective_names) == 1:
             if objective_name != self.objective_names[0]:
-                raise ValueError(f"Objective '{objective_name}' is not configured.")
+                raise ValueError(
+                    f"Objective '{objective_name}' is not configured."
+                )
             return
 
         if objective_name == self.objective_names[0]:
@@ -539,7 +681,10 @@ class LandingOptimalControlProblem:
             self.homotopy_history = []
             solution = None
             for epsilon in self.CONTROL_HOMOTOPY_EPSILONS:
-                self.opti.set_value(self.control_homotopy_epsilon, epsilon)
+                self.opti.set_value(
+                    self.control_homotopy_epsilon,
+                    epsilon,
+                )
                 solution = self.opti.solve()
                 stats = solution.stats()
                 objective_value = float(
@@ -549,15 +694,19 @@ class LandingOptimalControlProblem:
                     "epsilon": float(epsilon),
                     "objective": objective_value,
                     "iterations": int(stats.get("iter_count", 0)),
-                    "status": str(stats.get("return_status", "unknown")),
+                    "status": str(
+                        stats.get("return_status", "unknown")
+                    ),
                 })
                 print(
                     "Control homotopy: "
-                    f"epsilon={epsilon:g}, objective={objective_value:.8f}, "
+                    f"epsilon={epsilon:g}, "
+                    f"objective={objective_value:.8f}, "
                     f"iterations={stats.get('iter_count', 0)}"
                 )
                 self.set_warm_start(
-                    solution.value(self.X), solution.value(self.U)
+                    solution.value(self.X),
+                    solution.value(self.U),
                 )
             return solution
 
@@ -581,14 +730,29 @@ class LandingOptimalControlProblem:
                 for name, expression in self.objectives.items()
             },
 
-            "time": np.linspace(
-                self.t0,
-                self.tf,
-                self.N + 1,
+            "time": np.asarray(
+                [
+                    float(solution.value(t))
+                    for t in self.time_nodes
+                ],
+                dtype=float,
             ),
 
-            "control_time": (
-                self.t0
-                + np.arange(self.N) * self.dt
+            "control_time": np.asarray(
+                [
+                    float(solution.value(t))
+                    for t in self.interval_start_times
+                ],
+                dtype=float,
             ),
+
+            **({
+                "phase_durations": np.asarray(
+                    solution.value(self.phase_durations),
+                    dtype=float,
+                ).reshape(-1),
+                "phase_boundaries_m": list(
+                    self.phase_decomposition.boundaries_m
+                ),
+            } if self.phase_enabled else {}),
         }

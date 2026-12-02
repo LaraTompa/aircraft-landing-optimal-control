@@ -19,7 +19,7 @@ terminal_state:
   horizontal_position: null      # free in the paper
   altitude: null                 # free; this is an abort-landing problem
   airspeed: null                 # free in the paper
-  flight_path_angle: 7.431              # deg; gamma_f = 0.1296942 rad
+  flight_path_angle: 7.431           # deg; gamma_f = 0.1296942 rad
   angle_of_attack: null          # free in the paper
 
 state_constraints:

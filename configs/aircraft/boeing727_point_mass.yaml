@@ -1,0 +1,31 @@
+# Boeing 727 data from Table 1 of Bulirsch, Montrone & Pesch (1990, Part 1 appendix),
+# converted from ft/lb/slug to SI. Used to validate the point-mass model against the paper.
+name: boeing727_point_mass
+
+physical:
+  mass: 68043.188                   # kg; mg = 150000 lb with g = 32.172 ft/s^2
+  wing_area: 144.9287               # m^2; 1560 ft^2
+  thrust_axis_inclination: 0.034907 # rad; delta = 2 deg
+  gravity: 9.8060256                # m/s^2; 32.172 ft/s^2
+  air_density: 1.135380             # kg/m^3; 0.2203e-2 lb s^2/ft^4
+
+thrust_model:
+  A0: 198212.755                    # N; 0.4456e5 lb
+  A1: -349.96179                    # N/(m/s); -0.2398e2 lb s/ft
+  A2: 0.690433                      # N/(m/s)^2; 0.1442e-1 lb s^2/ft^2
+  power_schedule:
+    beta0: 0.3825
+    beta_dot0: 0.2                  # 1/s
+    t0: 3.0875                      # s; (1 - beta0) / beta_dot0
+
+aerodynamics:
+  drag:
+    B0: 0.1552
+    B1: 0.12369                     # per rad
+    B2: 2.4203                      # per rad^2
+  lift:
+    C0: 0.7125
+    C1: 6.0877                      # per rad
+    C2: -9.0277                     # per rad^2
+    alpha_star: 0.209440            # rad; 12 deg
+    alpha_max: 0.300197             # rad; 17.2 deg

@@ -8,6 +8,8 @@ from aircraft_optimal_control.optimal_control.problem import (
     LandingOptimalControlProblem,
 )
 from aircraft_optimal_control.numerical_integration.integrators import get_integrator
+from aircraft_optimal_control.disturbance.paper_windshear import PaperWindshear
+from aircraft_optimal_control.models.factory import create_aircraft_model
 
 
 def build_ocp(config, aircraft_model):
@@ -38,6 +40,8 @@ def build_ocp(config, aircraft_model):
         solver_options=config.solver.options,
         transcription_method=config.transcription.method,
         control_homotopy=config.experiment.control_homotopy,
+        tail_regularization=config.experiment.tail_regularization,
+        phase_decomposition=config.transcription.phase_decomposition,
     )
 
     return problem
@@ -110,6 +114,196 @@ def run_comparison(config, aircraft_model, results_dir=None):
     return results
 
 
+def run_wind_homotopy(config, results_dir=None):
+    """
+    Solve the paper minimax problem by gradually increasing
+    the PaperWindshear intensity from zero to one.
+
+    Each stage uses a fresh aircraft model and OCP.
+    The previous solution initializes the next stage.
+    """
+
+    if config.wind.type != "paper_windshear":
+        raise ValueError(
+            "Wind homotopy requires wind.type = 'paper_windshear'."
+        )
+
+    if config.dynamics.model != "point_mass":
+        raise ValueError(
+            "Wind homotopy currently supports the paper point-mass model."
+        )
+
+    if len(config.experiment.objectives) != 1:
+        raise ValueError(
+            "Wind homotopy requires exactly one objective."
+        )
+
+    if config.experiment.control_homotopy:
+        raise ValueError(
+            "Disable control_homotopy initially to isolate wind continuation."
+        )
+
+    # Continuation schedule
+    intensity_schedule = [0.0, 0.1, 0.25, 0.5, 0.75, 1.0]
+
+    objective_name = config.experiment.objectives[0]
+    results_dir = Path(results_dir or Path("results") / config.name)
+    stages_dir = results_dir / "wind_homotopy"
+    stages_dir.mkdir(parents=True, exist_ok=True)
+
+    previous_X = None
+    previous_U = None
+
+    stage_results = {}
+    history = []
+
+    for stage, nu in enumerate(intensity_schedule):
+
+        print("\n" + "=" * 65)
+        print(f"WIND HOMOTOPY STAGE {stage + 1}/{len(intensity_schedule)}")
+        print(f"Wind intensity nu = {nu:.2f}")
+        print("=" * 65)
+
+        # 1. Construct the wind field at the current intensity
+        wind_model = PaperWindshear(nu=nu, units="si")
+
+        # 2. Construct a fresh aircraft model
+        aircraft_model = create_aircraft_model(
+            model=config.dynamics.model,
+            aircraft_config=config.aircraft,
+            wind_model=wind_model,
+            wind_aware=config.dynamics.wind_aware,
+        )
+
+        # 3. Build a fresh OCP with unchanged problem constraints
+        problem = build_ocp(config, aircraft_model)
+
+        # 4. Warm-start from the preceding wind intensity
+        if previous_X is not None:
+            problem.set_warm_start(previous_X, previous_U)
+            print("Warm-starting from previous wind intensity.")
+
+        # 5. Solve
+        try:
+            solution = problem.solve(objective_name)
+        except RuntimeError as error:
+            history.append({
+                "nu": float(nu),
+                "status": "Solve_Failed",
+                "error": str(error),
+            })
+            print(f"Stage failed at nu={nu:.2f}: {error}")
+            break
+
+        stats = solution.stats()
+        status = str(stats.get("return_status", "unknown"))
+
+        if status not in {
+            "Solve_Succeeded",
+            "Solved_To_Acceptable_Level",
+        }:
+            history.append({
+                "nu": float(nu),
+                "status": status,
+                "iterations": int(stats.get("iter_count", 0)),
+            })
+            print(f"Stopping continuation: solver status = {status}")
+            break
+
+        # 6. Extract and save this stage
+        extracted = problem.extract_solution(solution)
+
+        X = np.asarray(extracted["X"], dtype=float)
+        U = np.asarray(extracted["U"], dtype=float)
+
+        altitude_index = problem.STATE_INDICES["altitude"]
+        minimum_altitude = float(np.min(X[altitude_index, :]))
+        objective_value = float(
+            extracted["objectives"][objective_name]
+        )
+
+        stage_name = f"nu_{nu:.2f}".replace(".", "_")
+        stage_dir = stages_dir / stage_name
+        stage_dir.mkdir(parents=True, exist_ok=True)
+
+        np.savez_compressed(
+            stage_dir / "solution.npz",
+            X=X,
+            U=U,
+            time=extracted["time"],
+            control_time=extracted["control_time"],
+        )
+
+        stage_metadata = {
+            "wind_intensity": float(nu),
+            "objective": objective_value,
+            "minimum_altitude_m": minimum_altitude,
+            "iterations": int(stats.get("iter_count", 0)),
+            "status": status,
+        }
+
+        with open(
+            stage_dir / "metadata.json", "w", encoding="utf-8"
+        ) as file:
+            json.dump(stage_metadata, file, indent=4)
+
+        history.append(stage_metadata)
+        stage_results[nu] = extracted
+
+        print(f"Objective: {objective_value:.8f}")
+        print(f"Minimum altitude: {minimum_altitude:.3f} m")
+        print(f"Iterations: {stats.get('iter_count', 0)}")
+        print(f"Status: {status}")
+
+        # 7. Use this solution as the next stage's initial guess
+        previous_X = X.copy()
+        previous_U = U.copy()
+
+    # Save continuation summary
+    summary = {
+        "experiment": config.name,
+        "method": "paper_windshear_intensity_homotopy",
+        "intensity_schedule": intensity_schedule,
+        "stages": history,
+    }
+
+    with open(
+        stages_dir / "homotopy_summary.json",
+        "w",
+        encoding="utf-8",
+    ) as file:
+        json.dump(summary, file, indent=4)
+
+    print(f"\nWind homotopy results saved to: {stages_dir}")
+
+    # Plot the final successful solution using the existing plotting pipeline
+    if stage_results and (
+        config.visualization.plots
+        or config.visualization.wind_field
+        or config.visualization.animation
+    ):
+        final_nu = max(stage_results.keys())
+
+        final_wind_model = PaperWindshear(
+            nu=final_nu, units="si"
+        )
+        final_aircraft_model = create_aircraft_model(
+            model=config.dynamics.model,
+            aircraft_config=config.aircraft,
+            wind_model=final_wind_model,
+            wind_aware=config.dynamics.wind_aware,
+        )
+
+        run_visualizations(
+            results={objective_name: stage_results[final_nu]},
+            config=config,
+            aircraft_model=final_aircraft_model,
+            results_dir=stages_dir / f"nu_{final_nu:.2f}".replace(".", "_"),
+        )
+
+    return stage_results
+
+
 def save_results(results, config, results_dir):
     """
     Save numerical solutions and experiment metadata.
@@ -147,6 +341,17 @@ def save_results(results, config, results_dir):
             name: float(value)
             for name, value in solution["objectives"].items()
         }
+
+        if "phase_durations" in solution:
+            metadata["phase_decomposition"] = {
+                "enabled": True,
+                "phase_durations_s": [
+                    float(v) for v in solution["phase_durations"]
+                ],
+                "boundaries_m": [
+                    float(v) for v in solution["phase_boundaries_m"]
+                ],
+            }
 
     np.savez_compressed(
         results_dir / "solutions.npz",

@@ -1,0 +1,13 @@
+# Comparison with Bulirsch-Montrone-Pesch (1990, Part 2): Boeing 727 runs and the Airbus reference.
+# Solve each experiment first: python land_airplane.py <experiment>
+# Results are written to results/<name>/.
+name: paper_comparison_boeing727
+
+runs:
+  - label: Ours, Boeing 727 (single phase)
+    experiment: baseline_pointmass_boeing727.yaml
+    forward_check: true
+  - label: Ours, Boeing 727 (5-phase)
+    experiment: baseline_pointmass_boeing727_multiphase.yaml
+  - label: Ours, Airbus (5-phase)
+    experiment: baseline_pointmass_multiphase.yaml

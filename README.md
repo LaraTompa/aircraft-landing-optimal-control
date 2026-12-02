@@ -82,6 +82,30 @@ The new dynamics use the existing wind interface unchanged. A paper-model landin
 
 `PaperWindshear(nu=1.0)` implements the steady Bulirsch–Montrone–Pesch profile. Its default `units="si"` adapts the paper's feet and ft/s equations to the point-mass model's metre, m/s interface; use `units="ft"` to query the equations directly in paper units. The Gaussian downdraft remains available as a separate wind model.
 
+The optional multiphase abort-landing experiment uses five spatial phases with boundaries at 500, 2300, 4100, and 4600 ft. This adapts the phase splitting to the existing B–M–P wind profile while keeping the configured Airbus dynamics; it is not a full reproduction of the separate Boeing DAE model in reference [3].
+
+The configurable microburst is a stationary analytical field combining a Gaussian downdraft and a horizontally divergent outflow. With \(\Delta s=s-s_c\), \(\Delta h=h-h_c\), and \(\Delta h_o=h-h_o\), its wind is
+\[
+w_h=-W_d\exp\!\left[-\frac12\left(\frac{\Delta s^2}{\sigma_s^2}+\frac{\Delta h^2}{\sigma_h^2}\right)\right],\qquad
+w_s=W_o\tanh\!\left(\frac{\Delta s}{L}\right)\,
+\exp\!\left[-\left(\frac{\Delta s}{E_s}\right)^2-\left(\frac{\Delta h_o}{E_h}\right)^2\right].
+\]
+Here \(\sigma_s,\sigma_h\) are the configured standard deviations; \(W_d\) and \(W_o\) are the maximum vertical and horizontal wind magnitudes, and \(L,E_s,E_h\) describe the outflow shape. The wind acceleration passed to the aircraft equations is the stationary material derivative \(\dot{\mathbf w}=\nabla\mathbf w\,[\dot s,\dot h]^T\).
+
+### Comparison with the paper (Bulirsch–Montrone–Pesch, 1990, Part 2)
+
+`configs/aircraft/boeing727_point_mass.yaml` holds the paper's Boeing 727 data (Table 1 of Part 1, converted to SI), so the minimax problem can be compared with the paper like for like. The Airbus configs are not expected to reproduce the paper's numbers.
+
+```bash
+python land_airplane.py baseline_pointmass_boeing727.yaml             # Boeing 727, single phase
+python land_airplane.py baseline_pointmass_boeing727_multiphase.yaml  # Boeing 727, five-phase
+python scripts/compare_with_paper.py [paper_boeing727.yaml]           # Error table, overlay plots, error plots
+```
+
+The comparison config (`configs/comparisons/*.yaml`) lists the experiments to compare (and optionally a forward-simulation check per run); outputs go to `results/<name>/` as `paper_vs_ours.png`, `paper_vs_ours_error.png` and `comparison_summary.json`. Scalars come from Table 1 of Part 2; the curves (Figs. 37, 38, 39, 41) are digitized from the scan in `scripts/paper_reference/montrone1990_minimax_digitized.csv` (accuracy roughly 0.1–1 ft/s, 0.2° and 1 ft). The forward check integrates the model with the paper's control structure (α at α_max until 37.647 s, then α̇ = −u_max).
+
+After the last touch point (t ≈ 26 s) the minimax cost is flat, so the tail is non-unique. The Boeing experiments set `experiment.tail_regularization` (`start_time`, `weight` in metres) to add a tiny cost on `α_max − α` there, which selects the paper's structure (α = α_max, then a maximum-rate ramp-down to meet γ_f).
+
 ### Dependencies
 | Package | Purpose |
 |---|---|
@@ -95,3 +119,5 @@ The new dynamics use the existing wind interface unchanged. A paper-model landin
 [1] Standardized Geometry Formats for Aircraft Conceptual Design and Phisics-based Aerodynamics and Structural Analysis, Liana Coellen, 2021
 
 [2] Abort Landing in the Presence of a Windshear as a Minmax Optimal Control Problem, R. Bulirsch, F. Montrone, H.J. Pesch, 1991
+
+[3] A new optimization-based approach for aircraft landing in the presence of windshear, Paweł Drag, Krystyn Styczen, 2017
