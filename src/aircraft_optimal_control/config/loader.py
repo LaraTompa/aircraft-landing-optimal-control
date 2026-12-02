@@ -193,13 +193,13 @@ class DynamicsConfig:
 class PhaseDecompositionConfig:
     enabled: bool = False
     boundaries_m: tuple[float, ...] = (
-        152.4, 1249.68, 1402.08
+        152.4, 701.04, 1249.68, 1402.08
     )
     intervals_per_phase: tuple[int, ...] = (
-        7, 42, 6, 45
+        7, 21, 21, 6, 45
     )
     initial_durations: tuple[float, ...] = (
-        2.6259, 16.4783, 2.1744, 18.7214
+        2.6259, 8.23915, 8.23915, 2.1744, 18.7214
     )
     minimum_phase_duration: float = 0.1
 
@@ -224,6 +224,9 @@ class ExperimentSettings:
     objectives: list[str]
     warm_start: bool
     control_homotopy: bool = False
+    # Optional {"start_time": s, "weight": m}: tie-break for the non-unique tail of the
+    # minimax problem, favouring alpha = alpha_max after start_time.
+    tail_regularization: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -965,19 +968,19 @@ def load_experiment(config_path: str | Path) -> ExperimentConfig:
         boundaries_m=tuple(
             float(v) for v in phase_data.get(
                 "boundaries_m",
-                (152.4, 1249.68, 1402.08),
+                (152.4, 701.04, 1249.68, 1402.08),
             )
         ),
         intervals_per_phase=tuple(
             int(v) for v in phase_data.get(
                 "intervals_per_phase",
-                (7, 42, 6, 45),
+                (7, 21, 21, 6, 45),
             )
         ),
         initial_durations=tuple(
             float(v) for v in phase_data.get(
                 "initial_durations",
-                (2.6259, 16.4783, 2.1744, 18.7214),
+                (2.6259, 8.23915, 8.23915, 2.1744, 18.7214),
             )
         ),
         minimum_phase_duration=float(
@@ -1043,6 +1046,15 @@ def load_experiment(config_path: str | Path) -> ExperimentConfig:
 
         control_homotopy=bool(
             experiment_settings_data.get("control_homotopy", False)
+        ),
+
+        tail_regularization=(
+            {
+                "start_time": float(tail_data["start_time"]),
+                "weight": float(tail_data["weight"]),
+            }
+            if (tail_data := experiment_settings_data.get("tail_regularization"))
+            else None
         ),
     )
 
@@ -1124,21 +1136,28 @@ def load_experiment(config_path: str | Path) -> ExperimentConfig:
                 "Phase decomposition currently requires multiple_shooting."
             )
 
-        if len(phase.boundaries_m) != 3 or not all(
-            phase.boundaries_m[i] < phase.boundaries_m[i + 1]
-            for i in range(2)
+        if (
+            not phase.boundaries_m
+            or not all(math.isfinite(v) for v in phase.boundaries_m)
+            or any(
+                phase.boundaries_m[i] >= phase.boundaries_m[i + 1]
+                for i in range(len(phase.boundaries_m) - 1)
+            )
         ):
             raise ValueError(
-                "Phase decomposition requires three strictly "
+                "Phase decomposition requires finite, strictly "
                 "increasing boundaries_m values."
             )
 
+        phase_count = len(phase.boundaries_m) + 1
+
         if (
-            len(phase.intervals_per_phase) != 4
+            len(phase.intervals_per_phase) != phase_count
             or any(v <= 0 for v in phase.intervals_per_phase)
         ):
             raise ValueError(
-                "intervals_per_phase must contain four positive integers."
+                f"intervals_per_phase must contain {phase_count} "
+                "positive integers."
             )
 
         if sum(phase.intervals_per_phase) != problem.time.intervals:
@@ -1148,11 +1167,12 @@ def load_experiment(config_path: str | Path) -> ExperimentConfig:
             )
 
         if (
-            len(phase.initial_durations) != 4
+            len(phase.initial_durations) != phase_count
             or any(v <= 0 for v in phase.initial_durations)
         ):
             raise ValueError(
-                "initial_durations must contain four positive values."
+                f"initial_durations must contain {phase_count} "
+                "positive values."
             )
 
         if not math.isclose(

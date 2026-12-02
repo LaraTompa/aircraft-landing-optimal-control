@@ -510,6 +510,9 @@ def solve_ocp(
         "objective": float(result["f"]),
         "L": float(L),
         "midpoint_value": midpoint_value,
+        "midpoint_multiplier": (
+            float(lam_g[n_equalities - 1]) if midpoint_value is not None else None
+        ),
         "initial_a": initial_a,
         "iterations": stats.get("iter_count", -1),
         "status": stats.get("return_status", "unknown"),

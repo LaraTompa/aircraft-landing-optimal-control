@@ -24,8 +24,8 @@ class MicroburstWindField(WindField):
 
         # Central Gaussian downdraft
         downdraft_exponent = (
-            -(dx / cfg.sigma_s) ** 2
-            -(dh / cfg.sigma_h) ** 2
+            -0.5 * (dx / cfg.sigma_s) ** 2
+            -0.5 * (dh / cfg.sigma_h) ** 2
         )
 
         w_h = (
@@ -63,11 +63,11 @@ class MicroburstWindField(WindField):
         w_h = wind[1]
 
         dw_h_ds = (
-            -2.0 * dx / cfg.sigma_s**2
+            -dx / cfg.sigma_s**2
         ) * w_h
 
         dw_h_dh = (
-            -2.0 * dh / cfg.sigma_h**2
+            -dh / cfg.sigma_h**2
         ) * w_h
 
         # Horizontal outflow and its spatial derivatives

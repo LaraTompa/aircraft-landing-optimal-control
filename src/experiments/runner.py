@@ -40,6 +40,7 @@ def build_ocp(config, aircraft_model):
         solver_options=config.solver.options,
         transcription_method=config.transcription.method,
         control_homotopy=config.experiment.control_homotopy,
+        tail_regularization=config.experiment.tail_regularization,
         phase_decomposition=config.transcription.phase_decomposition,
     )
 

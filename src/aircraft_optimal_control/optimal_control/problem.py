@@ -46,7 +46,9 @@ class LandingOptimalControlProblem:
         transcription_method="multiple_shooting",
         control_homotopy=False,
         phase_decomposition=None,
+        tail_regularization=None,
     ):
+        self.tail_regularization = tail_regularization
         self.aircraft_model = aircraft_model
         self.aircraft_state_dim = aircraft_model.STATE_DIM
         self.STATE_INDICES = dict(aircraft_model.STATE_INDICES)
@@ -230,6 +232,8 @@ class LandingOptimalControlProblem:
                     epsilon * objective_scale * 0.5 * normalized_effort
                 )
                 self.control_homotopy_epsilon = epsilon
+            if self.tail_regularization:
+                minimax_objective += self._tail_regularization_term()
             self.objectives = {self.objective_names[0]: minimax_objective}
         else:
             self.objectives = build_objectives(
@@ -351,11 +355,45 @@ class LandingOptimalControlProblem:
             self.solver_options,
         )
 
+    def _tail_regularization_term(self):
+        """Tie-break for the tail after the last touch point.
+
+        The minimax cost is flat there, so the tail is non-unique. A small linear cost on
+        (alpha_max - alpha) selects the paper's structure: alpha stays at alpha_max as long
+        as the final flight-path-angle condition allows, then decreases at the maximum rate.
+        Tail intervals are chosen from the nominal mesh times.
+        """
+        if "angle_of_attack" not in self.STATE_INDICES:
+            raise ValueError("tail_regularization requires an angle-of-attack state.")
+        alpha_max = self.config.state_constraints.angle_of_attack_max
+        if alpha_max is None:
+            alpha_max = self.aircraft_model.aircraft.aerodynamics.alpha_max
+        alpha_index = self.STATE_INDICES["angle_of_attack"]
+        start_time = self.tail_regularization["start_time"]
+        weight = self.tail_regularization["weight"]
+
+        if self.phase_enabled:
+            nominal_dt = []
+            for count, duration in zip(
+                self.phase_decomposition.intervals_per_phase,
+                self.phase_decomposition.initial_durations,
+            ):
+                nominal_dt += [duration / count] * count
+        else:
+            nominal_dt = [self.dt] * self.N
+        nominal_start = self.t0 + np.concatenate(([0.0], np.cumsum(nominal_dt)[:-1]))
+
+        total = 0
+        for k in range(self.N):
+            if nominal_start[k] >= start_time:
+                total += self.interval_dt[k] * (alpha_max - self.X[alpha_index, k])
+        return weight * total / (alpha_max * (self.tf - self.t0))
+
     def _build_phase_time_grid(self):
         """Create free phase durations and a global-time mesh."""
         phase = self.phase_decomposition
         counts = tuple(phase.intervals_per_phase)
-        self.phase_durations = self.opti.variable(4)
+        self.phase_durations = self.opti.variable(len(counts))
         self.opti.subject_to(
             ca.sum1(self.phase_durations) == self.tf - self.t0
         )
@@ -389,7 +427,7 @@ class LandingOptimalControlProblem:
 
         x_index = self.STATE_INDICES["horizontal_position"]
         for node_index, boundary in zip(
-            self.phase_node_indices[:3], phase.boundaries_m
+            self.phase_node_indices, phase.boundaries_m
         ):
             self.opti.subject_to(
                 self.X[x_index, node_index] == boundary

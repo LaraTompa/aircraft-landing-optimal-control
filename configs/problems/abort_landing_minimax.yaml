@@ -49,7 +49,6 @@ objectives:
     type: minimax_clearance
     theta: 1.0
     runway_height: 304.8          # m; h_R = 1000 ft in the paper
-    integral_weight: 0.0
 
 initial_guess:
   angle_of_attack_rate: 0.0      # deg/s

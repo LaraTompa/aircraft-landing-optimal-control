@@ -225,3 +225,4 @@ __marimo__/
 # Tests folder for local testing
 scripts/tests/
 /results/
+scripts/paper_reference/
