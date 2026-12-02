@@ -1,0 +1,5 @@
+# Bulirsch–Montrone–Pesch steady windshear (equation 6), attenuated to 90% intensity.
+# Used as the second scenario (nu_2) in the two-scenario robust minimax problem.
+name: paper_windshear_nu0_9
+type: paper_windshear
+nu: 0.9

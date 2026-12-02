@@ -1,0 +1,49 @@
+# Two-scenario robust minimax problem: two copies of the paper point-mass
+# dynamics (same aircraft, identical initial condition) flown through two
+# wind intensities (nu_1, nu_2; selected by the referencing experiment
+# YAML's wind_1/wind_2 files) under one shared control trajectory
+# u(t) = alpha_dot(t).
+#
+# Objective: max_u min_t (h_1(t) + h_2(t)).
+# Path constraint per scenario: h_i(t) >= fraction_of_h0 * h0, where h0 is
+# the worst-case altitude achieved by the already-solved single-scenario
+# paper minimax problem referenced in path_clearance.h0_source. h0 is
+# derived as runway_height - zeta*, with zeta* read from that baseline's
+# saved metadata.json (run the baseline experiment first).
+name: two_scenario_minimax
+
+time:
+  initial: 0.0
+  final: 40.0
+  intervals: 100
+
+initial_state:
+  horizontal_position: 0.0       # m; 0 ft
+  altitude: 182.88               # m; 600 ft
+  airspeed: 73.06056             # m/s; 239.7 ft/s
+  flight_path_angle: -2.249             # deg; paper table
+  angle_of_attack: 7.353                # deg; paper table
+
+state_constraints:
+  airspeed:
+    min: 1.0                       # m/s; keeps the 1/V dynamics in their physical domain
+    max: null
+  angle_of_attack:
+    min: null                     # paper constraint is one-sided: alpha <= alpha_max
+    max: null                     # inherit Airbus alpha_max from aircraft YAML
+
+control_constraints:
+  angle_of_attack_rate:
+    min: -3.0                      # deg/s; -0.05236 rad/s
+    max: 3.0                       # deg/s; +0.05236 rad/s
+
+path_clearance:
+  fraction_of_h0: 0.9
+  h0_source:
+    # Run configs/experiments/baseline_pointmass.yaml first so this file exists.
+    metadata_path: ../../results/baseline_pointmass_paper_minimax/metadata.json
+    objective_name: minimax_clearance
+    runway_height: 304.8          # m; must match the runway_height used to produce h0_source
+
+initial_guess:
+  angle_of_attack_rate: 0.0      # deg/s
