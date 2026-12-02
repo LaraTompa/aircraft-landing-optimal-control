@@ -1,0 +1,31 @@
+# Two-scenario robust minimax abort-landing experiment: one shared control
+# trajectory flown through two wind intensities (nu_1=1.0, nu_2=0.9),
+# maximizing the worst-case combined clearance min_t (h_1(t) + h_2(t)).
+name: two_scenario_minimax
+
+aircraft: ../aircraft/airbus_point_mass.yaml
+wind_1: ../wind/paper_windshear.yaml          # nu_1 = 1.0
+wind_2: ../wind/paper_windshear_nu0_9.yaml    # nu_2 = 0.9
+problem: ../problems/two_scenario_minimax.yaml
+
+dynamics:
+  model: point_mass
+  wind_aware: true
+
+transcription:
+  method: multiple_shooting
+  integrator: RK4
+
+solver:
+  name: ipopt
+  options:
+    expand: true
+    max_iter: 3000
+    tol: 1.0e-7
+    print_level: 5
+
+experiment:
+  type: two_scenario_minimax
+
+visualization:
+  plots: true

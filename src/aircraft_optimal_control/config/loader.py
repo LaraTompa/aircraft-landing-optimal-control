@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import json
 import math
 import yaml
 
@@ -1260,3 +1261,340 @@ def load_experiment(config_path: str | Path) -> ExperimentConfig:
         )
 
     return config
+
+
+# ============================================================
+# 6. Two-scenario robust minimax configuration
+#
+# Two copies of the point-mass dynamics (same aircraft, identical initial
+# condition) driven by one shared control, under two wind intensities.
+# This is kept separate from ExperimentConfig/ProblemConfig/load_experiment
+# above so the existing single-scenario pipeline is unaffected.
+# ============================================================
+
+@dataclass(frozen=True)
+class ClearanceSourceConfig:
+    """Baseline single-scenario minimax result used to derive h0."""
+
+    metadata_path: Path
+    objective_name: str
+    runway_height: float
+
+
+@dataclass(frozen=True)
+class PathClearanceConfig:
+    """h_i(t) >= fraction * h0 path constraint, shared by both scenarios."""
+
+    fraction: float
+    source: ClearanceSourceConfig
+    h0: float
+
+
+@dataclass(frozen=True)
+class TwoScenarioProblemConfig:
+    name: str
+
+    time: TimeConfig
+    initial_state: BoundaryState
+
+    state_constraints: StateConstraints
+    control_constraints: ControlConstraints
+
+    path_clearance: PathClearanceConfig
+    initial_guess: InitialGuess
+
+
+@dataclass(frozen=True)
+class TwoScenarioExperimentConfig:
+    name: str
+
+    aircraft: PointMassAircraftConfig
+    wind_1: WindConfig
+    wind_2: WindConfig
+    problem: TwoScenarioProblemConfig
+
+    dynamics: DynamicsConfig
+    transcription: TranscriptionConfig
+    solver: SolverConfig
+
+    experiment: ExperimentSettings
+    visualization: VisualizationConfig
+
+    config_path: Path
+
+
+def _compute_h0(source: ClearanceSourceConfig) -> float:
+    """h0 = runway_height - zeta*.
+
+    zeta* is the optimal value of the epigraph variable in the referenced
+    baseline single-scenario minimax solution (saved in its metadata.json
+    as objectives.<objective_name>.<objective_name>). Since
+    zeta* = runway_height - min_t h(t) at that optimum, h0 recovers the
+    actual worst-case altitude achieved by the baseline trajectory.
+    """
+
+    if not source.metadata_path.exists():
+        raise FileNotFoundError(
+            "path_clearance.h0_source.metadata_path does not exist: "
+            f"{source.metadata_path}. Run the referenced baseline "
+            "minimax experiment first so its metadata.json is available."
+        )
+
+    with source.metadata_path.open("r", encoding="utf-8") as file:
+        metadata = json.load(file)
+
+    try:
+        zeta_star = float(
+            metadata["objectives"][source.objective_name][source.objective_name]
+        )
+    except (KeyError, TypeError) as error:
+        raise KeyError(
+            f"Could not find objective '{source.objective_name}' in "
+            f"{source.metadata_path}"
+        ) from error
+
+    return source.runway_height - zeta_star
+
+
+def load_two_scenario_problem_config(
+    data: dict, config_path: Path
+) -> TwoScenarioProblemConfig:
+    """Load the two-scenario robust-minimax problem configuration.
+
+    Uses the same field conventions as the single-scenario point-mass
+    problem config (time/initial_state/state_constraints/
+    control_constraints/initial_guess), plus a `path_clearance` section
+    defining the fraction_of_h0 altitude floor shared by both scenarios.
+    Both scenarios share this single initial_state and these bounds.
+    """
+
+    time_data = require(data, "time", "problem")
+    initial_data = require(data, "initial_state", "problem")
+    state_data = require(data, "state_constraints", "problem")
+    control_data = require(data, "control_constraints", "problem")
+
+    alpha_data = state_data.get("angle_of_attack") or {}
+    alpha_rate_data = require(
+        control_data, "angle_of_attack_rate", "problem.control_constraints"
+    )
+    speed_data = require(state_data, "airspeed", "problem.state_constraints")
+
+    time_config = TimeConfig(
+        initial=float(require(time_data, "initial", "problem.time")),
+        final=float(require(time_data, "final", "problem.time")),
+        intervals=int(require(time_data, "intervals", "problem.time")),
+    )
+    if time_config.final <= time_config.initial:
+        raise ValueError("Final time must be greater than initial time.")
+    if time_config.intervals <= 0:
+        raise ValueError("Number of intervals must be positive.")
+
+    def number(mapping, key, converter=float):
+        value = mapping.get(key)
+        return None if value is None else converter(value)
+
+    initial_state = BoundaryState(
+        horizontal_position=number(initial_data, "horizontal_position"),
+        altitude=number(initial_data, "altitude"),
+        airspeed=number(initial_data, "airspeed"),
+        flight_path_angle=number(initial_data, "flight_path_angle", math.radians),
+        angle_of_attack=number(initial_data, "angle_of_attack", math.radians),
+    )
+    if any(
+        value is None
+        for value in (
+            initial_state.horizontal_position,
+            initial_state.altitude,
+            initial_state.airspeed,
+            initial_state.flight_path_angle,
+            initial_state.angle_of_attack,
+        )
+    ):
+        raise ValueError(
+            "problem.initial_state must fully specify the (shared) "
+            "initial condition for both scenarios."
+        )
+
+    state_constraints = StateConstraints(
+        altitude_min=None,
+        altitude_max=None,
+        airspeed_min=number(speed_data, "min"),
+        airspeed_max=number(speed_data, "max"),
+        flight_path_angle_min=None,
+        flight_path_angle_max=None,
+        angle_of_attack_min=number(alpha_data, "min", math.radians),
+        angle_of_attack_max=number(alpha_data, "max", math.radians),
+    )
+
+    control_constraints = ControlConstraints(
+        thrust_min=None,
+        thrust_max=None,
+        lift_coefficient_min=None,
+        lift_coefficient_max=None,
+        angle_of_attack_rate_min=math.radians(
+            float(require(alpha_rate_data, "min", "angle-of-attack-rate constraints"))
+        ),
+        angle_of_attack_rate_max=math.radians(
+            float(require(alpha_rate_data, "max", "angle-of-attack-rate constraints"))
+        ),
+    )
+
+    clearance_data = require(data, "path_clearance", "problem")
+    source_data = require(clearance_data, "h0_source", "problem.path_clearance")
+    source = ClearanceSourceConfig(
+        metadata_path=resolve_config_path(
+            config_path,
+            require(
+                source_data, "metadata_path", "problem.path_clearance.h0_source"
+            ),
+        ),
+        objective_name=str(
+            require(
+                source_data, "objective_name", "problem.path_clearance.h0_source"
+            )
+        ),
+        runway_height=float(
+            require(
+                source_data, "runway_height", "problem.path_clearance.h0_source"
+            )
+        ),
+    )
+    fraction = float(
+        require(clearance_data, "fraction_of_h0", "problem.path_clearance")
+    )
+    if not (0.0 < fraction <= 1.0):
+        raise ValueError("path_clearance.fraction_of_h0 must be in (0, 1].")
+
+    path_clearance = PathClearanceConfig(
+        fraction=fraction,
+        source=source,
+        h0=_compute_h0(source),
+    )
+
+    guess_data = require(data, "initial_guess", "problem")
+    initial_guess = InitialGuess(
+        thrust=None,
+        lift_coefficient=None,
+        angle_of_attack_rate=math.radians(
+            float(
+                require(
+                    guess_data, "angle_of_attack_rate", "problem.initial_guess"
+                )
+            )
+        ),
+    )
+
+    return TwoScenarioProblemConfig(
+        name=str(require(data, "name", "problem")),
+        time=time_config,
+        initial_state=initial_state,
+        state_constraints=state_constraints,
+        control_constraints=control_constraints,
+        path_clearance=path_clearance,
+        initial_guess=initial_guess,
+    )
+
+
+def load_two_scenario_experiment(
+    config_path: str | Path,
+) -> TwoScenarioExperimentConfig:
+    """Load a two-scenario (shared-control, dual-wind-intensity) experiment.
+
+    Mirrors load_experiment's file-resolution conventions, but expects
+    `wind_1`/`wind_2` instead of a single `wind`, and produces a
+    TwoScenarioProblemConfig instead of a ProblemConfig. Currently supports
+    only the point_mass model with multiple_shooting transcription.
+    """
+
+    config_path = Path(config_path).resolve()
+    experiment_data = load_yaml(config_path)
+
+    dynamics_data = require(experiment_data, "dynamics", "experiment")
+    model_name = str(require(dynamics_data, "model", "dynamics"))
+    if model_name != "point_mass":
+        raise ValueError(
+            "Two-scenario experiments currently support model: point_mass only."
+        )
+
+    aircraft_path = resolve_config_path(
+        config_path, require(experiment_data, "aircraft", "experiment")
+    )
+    wind_1_path = resolve_config_path(
+        config_path, require(experiment_data, "wind_1", "experiment")
+    )
+    wind_2_path = resolve_config_path(
+        config_path, require(experiment_data, "wind_2", "experiment")
+    )
+    problem_path = resolve_config_path(
+        config_path, require(experiment_data, "problem", "experiment")
+    )
+
+    aircraft = load_point_mass_aircraft_config(aircraft_path)
+    wind_1 = load_wind_config(load_yaml(wind_1_path))
+    wind_2 = load_wind_config(load_yaml(wind_2_path))
+    problem = load_two_scenario_problem_config(
+        load_yaml(problem_path), problem_path
+    )
+
+    dynamics = DynamicsConfig(
+        model=model_name,
+        wind_aware=bool(require(dynamics_data, "wind_aware", "dynamics")),
+    )
+
+    transcription_data = require(experiment_data, "transcription", "experiment")
+    transcription = TranscriptionConfig(
+        method=str(require(transcription_data, "method", "transcription")),
+        integrator=str(require(transcription_data, "integrator", "transcription")),
+    )
+    if transcription.method != "multiple_shooting":
+        raise ValueError(
+            "Two-scenario experiments currently support multiple_shooting only."
+        )
+
+    solver_data = require(experiment_data, "solver", "experiment")
+    solver = SolverConfig(
+        name=str(require(solver_data, "name", "solver")),
+        options=dict(solver_data.get("options", {})),
+    )
+    if solver.name.lower() != "ipopt":
+        raise ValueError(f"Unsupported solver: {solver.name}")
+
+    experiment_settings_data = require(
+        experiment_data, "experiment", "experiment configuration"
+    )
+    experiment_settings = ExperimentSettings(
+        type=str(require(experiment_settings_data, "type", "experiment")),
+        objectives=["minimax_sum_clearance"],
+        warm_start=False,
+    )
+    if experiment_settings.type != "two_scenario_minimax":
+        raise ValueError(
+            "load_two_scenario_experiment requires "
+            "experiment.type: two_scenario_minimax."
+        )
+
+    visualization_data = experiment_data.get("visualization", {})
+    visualization = VisualizationConfig(
+        plots=bool(visualization_data.get("plots", True)),
+        wind_field=bool(visualization_data.get("wind_field", False)),
+        animation=False,
+        animation_settings=AnimationSettings(
+            solution="minimax_sum_clearance",
+            playback_speed=1.0,
+            interval=30,
+        ),
+    )
+
+    return TwoScenarioExperimentConfig(
+        name=str(require(experiment_data, "name", "experiment")),
+        aircraft=aircraft,
+        wind_1=wind_1,
+        wind_2=wind_2,
+        problem=problem,
+        dynamics=dynamics,
+        transcription=transcription,
+        solver=solver,
+        experiment=experiment_settings,
+        visualization=visualization,
+        config_path=config_path,
+    )

@@ -7,6 +7,9 @@ import numpy as np
 from aircraft_optimal_control.optimal_control.problem import (
     LandingOptimalControlProblem,
 )
+from aircraft_optimal_control.optimal_control.two_scenario_problem import (
+    TwoScenarioLandingOCP,
+)
 from aircraft_optimal_control.numerical_integration.integrators import get_integrator
 from aircraft_optimal_control.disturbance.paper_windshear import PaperWindshear
 from aircraft_optimal_control.models.factory import create_aircraft_model
@@ -469,3 +472,127 @@ def run_visualizations(results, config, aircraft_model, results_dir):
         plt.show()
 
     return animation
+
+
+def build_two_scenario_ocp(config, aircraft_model_1, aircraft_model_2):
+    """
+    Build the two-scenario robust minimax landing problem from its config.
+    """
+
+    if config.transcription.method != "multiple_shooting":
+        raise ValueError(
+            "Two-scenario experiments currently support multiple_shooting only."
+        )
+
+    integrator = get_integrator(config.transcription.integrator)
+
+    return TwoScenarioLandingOCP(
+        aircraft_model_1=aircraft_model_1,
+        aircraft_model_2=aircraft_model_2,
+        problem_config=config.problem,
+        integrator=integrator,
+        solver_name=config.solver.name,
+        solver_options=config.solver.options,
+    )
+
+
+def run_two_scenario(config, aircraft_model_1, aircraft_model_2, results_dir=None):
+    """
+    Solve the shared-control, dual-wind-intensity robust minimax problem:
+    max_u min_t (h1(t) + h2(t)), subject to h_i(t) >= fraction_of_h0 * h0.
+    """
+
+    print("\n" + "=" * 60)
+    print(f"Solving two-scenario minimax problem: {config.name}")
+    print("=" * 60)
+
+    problem = build_two_scenario_ocp(config, aircraft_model_1, aircraft_model_2)
+    solution = problem.solve()
+    result = problem.extract_solution(solution)
+
+    print(
+        "min_t (h1(t) + h2(t)) = "
+        f"{result['min_combined_altitude']:.4f} m "
+        f"(path floor per scenario: {result['altitude_floor']:.4f} m)"
+    )
+
+    if results_dir is not None:
+        results_dir = Path(results_dir)
+        save_two_scenario_results(result, config, results_dir)
+
+    if config.visualization.plots:
+        if results_dir is None:
+            results_dir = Path("results") / config.name
+        plot_two_scenario_results(result, config, Path(results_dir))
+
+    return result
+
+
+def save_two_scenario_results(result, config, results_dir):
+    """
+    Save the two-scenario solution's numerical arrays and objective summary.
+    """
+
+    results_dir = Path(results_dir)
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    np.savez_compressed(
+        results_dir / "solutions.npz",
+        X1=result["X1"],
+        X2=result["X2"],
+        U=result["U"],
+        time=result["time"],
+        control_time=result["control_time"],
+    )
+
+    metadata = {
+        "experiment": config.name,
+        "objective": {
+            "min_combined_altitude": result["min_combined_altitude"],
+            "altitude_floor": result["altitude_floor"],
+        },
+    }
+
+    with open(results_dir / "metadata.json", "w", encoding="utf-8") as file:
+        json.dump(metadata, file, indent=4)
+
+    print(f"\nResults saved to: {results_dir}")
+
+
+def plot_two_scenario_results(result, config, results_dir):
+    """
+    Save one overlay plot of h1(t), h2(t), h1(t)+h2(t), and the shared
+    0.9*h0 path-constraint floor.
+    """
+
+    import matplotlib.pyplot as plt
+
+    altitude_index = result["altitude_index"]
+    time = result["time"]
+    h1 = result["X1"][altitude_index, :]
+    h2 = result["X2"][altitude_index, :]
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.plot(time, h1, label="h1(t)  (scenario 1)")
+    ax.plot(time, h2, label="h2(t)  (scenario 2)")
+    ax.plot(time, h1 + h2, label="h1(t) + h2(t)", linewidth=2)
+    ax.axhline(
+        result["altitude_floor"],
+        color="red",
+        linestyle="--",
+        label="fraction_of_h0 * h0 floor (per scenario)",
+    )
+    ax.set_xlabel("Time [s]")
+    ax.set_ylabel("Altitude [m]")
+    ax.set_title(f"Two-scenario robust minimax clearance: {config.name}")
+    ax.legend()
+    ax.grid(True)
+
+    results_dir = Path(results_dir)
+    plots_dir = results_dir / "plots"
+    plots_dir.mkdir(parents=True, exist_ok=True)
+    fig_path = plots_dir / "two_scenario_altitudes.png"
+    fig.savefig(fig_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"Plot saved to: {fig_path}")
