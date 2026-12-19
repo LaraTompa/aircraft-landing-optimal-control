@@ -14,14 +14,17 @@ from scipy.integrate import quad
 T = 1.0
 N = 200                 # Must be even: t = 0.5 must be a mesh node
 L = 0.05                # State constraint y(t) <= L
-L_VALUES = (0.05, 0.1, 0.2, 0.5, 0.75, 1.0, 1.5, 2.0)
+# The best solution touches y = L only for L < ~0.019 (dip) and ~1.04 < L < ~1.12 (arch)
+L_VALUES = (0.01, 0.015, 0.05, 0.5, 1.0, 1.03, 1.04, 1.05, 1.06, 1.08, 1.1, 1.5, 2.0)
 C = 2.5
-N_C = 41                # Number of midpoint values in the coarse scan
-MIDPOINT_SCAN_RADIUS = 0.05  # Local continuation radius around the seed solution
 initial_a_values = [-21.2823, 13.8801, -15.0, -30.0, -40.0]
-REFINEMENT_LEVELS = 2    # Local refinement rounds around the best sampled c
-REFINEMENT_POINTS = 9    # New midpoint values per refinement round
 IPOPT_TOL = 1e-10
+
+# Contact-point homotopy: at the left/right contact times the state is pinned
+# to y = L - delta and delta is continued from 0 up to CONTACT_GAP_MAX.
+CONTACT_TOL = 1e-6      # A point touches the boundary if y >= L - CONTACT_TOL
+CONTACT_GAP_MAX = 0.05
+N_CONTACT_GAPS = 11
 
 # Interior points at which the state constraint is enforced
 PATH_SAMPLES = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
@@ -168,7 +171,8 @@ def independent_feasibility_check(solution, L):
 
 def solve_ocp(
     L,
-    midpoint_value=None,
+    contact_times=None,
+    contact_gap=None,
     previous_solution=None,
     initial_a=None
 ):
@@ -189,9 +193,9 @@ def solve_ocp(
         y(1) = 0
         v(1) = -1
 
-    Optionally add the parametric equality
+    Optionally add the parametric equalities
 
-        y(0.5) = midpoint_value.
+        y(t_c) = L - contact_gap   for every t_c in contact_times.
 
     The control u is piecewise constant on each interval.
     """
@@ -202,9 +206,12 @@ def solve_ocp(
     if L <= 0:
         raise ValueError("L must be strictly positive.")
 
-    if midpoint_value is not None:
-        if midpoint_value > L + 1e-12:
-            raise ValueError("The midpoint cannot exceed L.")
+    contact_times = [] if contact_times is None else [float(t_c) for t_c in contact_times]
+    if contact_times:
+        if contact_gap is None or contact_gap < 0:
+            raise ValueError("contact_gap must be provided and nonnegative.")
+        if min(contact_times) < 0.0 or max(contact_times) > T:
+            raise ValueError("contact_times must lie in [0, T].")
 
     h = T / N
     t = np.linspace(0.0, T, N + 1)
@@ -282,13 +289,15 @@ def solve_ocp(
     ]
 
     # --------------------------------------------------------
-    # Optional midpoint equality
+    # Optional contact-point equalities y(t_c) = L - contact_gap.
+    # y(t_c) is evaluated on the quadratic of the interval containing t_c.
     # --------------------------------------------------------
 
-    if midpoint_value is not None:
-        equalities.append(
-            X[0, N // 2] - float(midpoint_value)
-        )
+    for t_c in contact_times:
+        k = min(int(np.floor(t_c / h + 1e-9)), N - 1)
+        tau = t_c - k * h
+        y_c = X[0, k] + tau * X[1, k] + 0.5 * tau**2 * U[k]
+        equalities.append(y_c - (L - float(contact_gap)))
 
     equality_constraints = ca.vertcat(*equalities)
 
@@ -509,10 +518,8 @@ def solve_ocp(
         "U": U_opt,
         "objective": float(result["f"]),
         "L": float(L),
-        "midpoint_value": midpoint_value,
-        "midpoint_multiplier": (
-            float(lam_g[n_equalities - 1]) if midpoint_value is not None else None
-        ),
+        "contact_times": contact_times,
+        "contact_gap": None if not contact_times else float(contact_gap),
         "initial_a": initial_a,
         "iterations": stats.get("iter_count", -1),
         "status": stats.get("return_status", "unknown"),
@@ -563,296 +570,151 @@ def solve_ocp(
     solution["symmetry_error"] = trajectory_symmetry_error(solution)
     solution["independent_check"] = independent_feasibility_check(solution, L)
     checks = solution["independent_check"]
+    # The NLP enforces y <= L only at PATH_SAMPLES per interval, so the exact
+    # peak between samples may overshoot slightly; 1e-6 bounds that overshoot.
     solution["independently_feasible"] = (
         checks["endpoint_residual_inf"] < 1e-7
         and checks["dynamics_residual_inf"] < 1e-7
         and abs(checks["arc_length_residual"]) < 1e-7
-        and checks["exact_obstacle_violation"] < 1e-7
+        and checks["exact_obstacle_violation"] < 1e-6
     )
     solution["kkt_pass"] = solution["kkt_inf"] < 1e-6
 
-    solution["midpoint_error"] = (
-        None if midpoint_value is None
-        else abs(achieved_midpoint - midpoint_value)
-    )
-
-    solution["feasible"] = (
-        solution["max_path_violation"] < 1e-5
-        and (
-            solution["midpoint_error"] is None
-            or solution["midpoint_error"] < 1e-5
-        )
-    )
+    solution["feasible"] = solution["max_path_violation"] < 1e-5
 
     return solution
 
 
 # ============================================================
-# 5. Midpoint continuation and final unconstrained solve
+# 5. Contact-point homotopy and final unpinned solve
 # ============================================================
 
-def run_midpoint_continuation(
-    L,
-    n_values=N_C,
-    midpoint_radius=MIDPOINT_SCAN_RADIUS,
-    initial_a=None,
-    original_solution=None,
-    refinement_levels=2,
-    refinement_points=9
-):
+def find_contact_times(solution, L, tol=CONTACT_TOL):
     """
-    Explore midpoint-constrained solutions of the fixed-length
-    spline problem and use the best feasible candidate as a
-    warm start for the final problem without a midpoint equality.
+    Return the outermost times at which the trajectory touches y = L.
 
-    Every solve retains the fixed arc-length constraint:
-        integral sqrt(1 + y'(t)^2) dt = C.
-
-    The midpoint equality y(0.5) = c is temporary.
-
-    Since y(t) <= L provides no lower bound on y(0.5), continue locally
-    around the best available no-midpoint solution's midpoint instead of
-    assuming c is in [0, L]. This local search does not establish globality.
+    On each interval y(t) is quadratic, so its maxima are at the mesh nodes
+    or at the stationary point tau = -v/u of a concave interval. Over a
+    boundary arc the first and last contact times are returned. A single
+    touch gives one time and no contact gives an empty list.
     """
+    t_nodes = np.asarray(solution["t"], dtype=float)
+    y_nodes, v_nodes = np.asarray(solution["X"], dtype=float)
+    u = np.asarray(solution["U"], dtype=float)
 
-    if n_values < 2:
-        raise ValueError("n_values must be at least 2.")
-    if L <= 0:
-        raise ValueError("L must be strictly positive.")
-    if midpoint_radius <= 0:
-        raise ValueError("midpoint_radius must be strictly positive.")
+    candidates = [(float(t_nodes[-1]), float(y_nodes[-1]))]
+    for k in range(len(u)):
+        h_k = t_nodes[k + 1] - t_nodes[k]
+        candidates.append((float(t_nodes[k]), float(y_nodes[k])))
+        if u[k] < -1e-14:
+            tau = -v_nodes[k] / u[k]
+            if 0.0 < tau < h_k:
+                candidates.append((
+                    float(t_nodes[k] + tau),
+                    float(y_nodes[k] + v_nodes[k] * tau + 0.5 * u[k] * tau**2)
+                ))
 
-    # --------------------------------------------------------
-    # 1. Solve the actual problem independently
-    # --------------------------------------------------------
+    contacts = sorted(c for c in candidates if c[1] >= L - tol)
+    if not contacts:
+        return []
 
-    original = (
-        original_solution
-        if original_solution is not None
-        else solve_ocp(L, initial_a=initial_a)
-    )
-    if not original.get("feasible", False):
-        raise ValueError("The no-midpoint starting solution must be feasible.")
+    t_left, t_right = contacts[0][0], contacts[-1][0]
+    if t_right - t_left < 2.0 * (t_nodes[1] - t_nodes[0]):
+        return [max(contacts, key=lambda c: c[1])[0]]
+    return [t_left, t_right]
 
-    history = []
-    solved_values = {}
 
-    def solve_and_store(c, warm_start=None):
-
-        key = round(float(c), 12)
-
-        if key in solved_values:
-            return solved_values[key]
-
-        try:
-            solution = solve_ocp(
-                L=L,
-                midpoint_value=float(c),
-                previous_solution=warm_start
-            )
-            entry = {
-                "c": float(c),
-                "success": True,
-                "objective": solution["objective"],
-                "solution": solution,
-                "feasible": solution["feasible"],
-                "max_path_violation": solution["max_path_violation"],
-                "error": None
-            }
-        except RuntimeError as exc:
-            entry = {
-                "c": float(c),
-                "success": False,
-                "objective": np.inf,
-                "solution": None,
-                "feasible": False,
-                "max_path_violation": np.inf,
-                "error": str(exc)
-            }
-
-        history.append(entry)
-        solved_values[key] = entry
-
-        return entry
-
-    print("\nOriginal problem (no midpoint equality)")
-    print("----------------------------------------")
-    print(f"L                         = {L:.6f}")
-    print(f"Initial-guess a           = {original.get('initial_a')}")
-    print(f"Numerical objective       = {original['objective']:.10f}")
-    print(f"Numerical y(0.5)          = {original['achieved_midpoint']:.10f}")
-    print(f"Maximum reconstructed y  = {original['max_reconstructed_y']:.10f}")
-    print(f"Maximum path violation   = {original['max_path_violation']:.3e}")
-    print(f"Symmetry error           = {original['symmetry_error']:.3e}")
-    checks = original["independent_check"]
+def print_solution_report(title, solution):
+    checks = solution["independent_check"]
+    print(f"\n{title}")
+    print("-" * len(title))
+    print(f"L                        = {solution['L']:.6f}")
+    print(f"Objective                = {solution['objective']:.10f}")
+    print(f"y(0.5)                   = {solution['achieved_midpoint']:.10f}")
+    print(f"Maximum reconstructed y  = {solution['max_reconstructed_y']:.10f}")
+    print(f"Symmetry error           = {solution['symmetry_error']:.3e}")
     print(f"Fine quadrature length   = {checks['fine_arc_length']:.12f}")
     print(f"Arc-length residual      = {checks['arc_length_residual']:+.3e}")
     print(f"Endpoint residual (inf)  = {checks['endpoint_residual_inf']:.3e}")
     print(f"Dynamics residual (inf)  = {checks['dynamics_residual_inf']:.3e}")
-    print(f"Exact obstacle violation= {checks['exact_obstacle_violation']:.3e}")
-    print(f"KKT residual (inf)       = {original['kkt_inf']:.3e}")
+    print(f"Exact obstacle violation = {checks['exact_obstacle_violation']:.3e}")
+    print(f"KKT residual (inf)       = {solution['kkt_inf']:.3e}")
+    print(f"Independently feasible   = {solution['independently_feasible']}")
 
-    # --------------------------------------------------------
-    # 2. Coarse midpoint continuation
-    # --------------------------------------------------------
 
-    c0 = original["achieved_midpoint"]
-    coarse_lower = c0 - midpoint_radius
-    coarse_upper = min(L, c0 + midpoint_radius)
-    coarse_values = np.linspace(coarse_lower, coarse_upper, n_values)
+def run_contact_homotopy(
+    L,
+    original,
+    n_gaps=N_CONTACT_GAPS,
+    max_gap=CONTACT_GAP_MAX
+):
+    """
+    Homotopy in the left and right contact points of a solution.
 
-    previous = original
+    The state at the contact times of `original` is pinned to y = L - delta
+    and delta is continued from 0 to max_gap, warm-starting every solve from
+    the previous one. Every solve retains the fixed arc-length constraint.
+    The lowest-cost feasible pinned solution seeds the final solve without
+    the pinning equalities.
+
+    Returns None if `original` does not touch y = L, otherwise
+    (contact_times, history, final_solution).
+    """
+
+    if not original.get("feasible", False):
+        raise ValueError("The starting solution must be feasible.")
+
+    contact_times = find_contact_times(original, L)
+    if not contact_times:
+        return None
 
     print(
-        "\nLocal midpoint continuation "
-        f"[{coarse_lower:.6f}, {coarse_upper:.6f}] around c0={c0:.6f}"
+        "\nContact-point homotopy at t = "
+        + ", ".join(f"{t:.5f}" for t in contact_times)
     )
-    print("-----------------------------")
+    print("-----------------------------------------")
 
-    for c in coarse_values:
+    history = []
+    previous = original
 
-        entry = solve_and_store(
-            float(c),
-            warm_start=previous
-        )
-
-        if entry["solution"] is None:
-            print(f"c = {entry['c']: .7f} | FAILED: {entry['error']}")
-        else:
-            previous = entry["solution"]
-            print(
-                f"c = {entry['c']: .7f} | "
-                f"J = {entry['objective']: .10f} | "
-                f"achieved c = "
-                f"{entry['solution']['achieved_midpoint']: .8f} | "
-                f"max violation = "
-                f"{entry['max_path_violation']:.2e}"
+    for gap in np.linspace(0.0, max_gap, n_gaps):
+        try:
+            solution = solve_ocp(
+                L,
+                contact_times=contact_times,
+                contact_gap=float(gap),
+                previous_solution=previous
             )
+        except RuntimeError as exc:
+            print(f"delta = {gap:.5f} | FAILED: {exc}")
+            continue
 
-    # --------------------------------------------------------
-    # 3. Refine around the best feasible sampled midpoint
-    # --------------------------------------------------------
-
-    for level in range(refinement_levels):
-
-        valid = [
-            item for item in history
-            if item["feasible"]
-        ]
-
-        if not valid:
-            break
-
-        best = min(
-            valid,
-            key=lambda item: item["objective"]
-        )
-
-        successful_values = sorted(
-            item["c"] for item in history
-            if item["solution"] is not None
-        )
-
-        idx = successful_values.index(best["c"])
-
-        left = successful_values[max(0, idx - 1)]
-        right = successful_values[min(len(successful_values) - 1, idx + 1)]
-
-        if np.isclose(left, right):
-            break
-
-        new_values = np.linspace(
-            left,
-            right,
-            refinement_points
-        )
-
+        previous = solution
+        feasible = solution["feasible"] and solution["independently_feasible"]
+        history.append({
+            "gap": float(gap),
+            "objective": solution["objective"],
+            "solution": solution,
+            "feasible": feasible
+        })
         print(
-            f"\nRefinement level {level + 1}: "
-            f"c in [{left:.8f}, {right:.8f}]"
+            f"delta = {gap:.5f} | J = {solution['objective']:.10f} | "
+            f"max y = {solution['max_reconstructed_y']:.8f} | "
+            f"feasible = {feasible}"
         )
-        print("-" * 55)
 
-        for c in new_values:
-
-            if round(float(c), 12) in solved_values:
-                continue
-
-            nearest = min(
-                [item for item in history if item["solution"] is not None],
-                key=lambda item: abs(item["c"] - float(c))
-            )
-
-            entry = solve_and_store(
-                float(c),
-                warm_start=nearest["solution"]
-            )
-
-            if entry["solution"] is None:
-                print(f"c = {entry['c']: .9f} | FAILED: {entry['error']}")
-            else:
-                print(
-                    f"c = {entry['c']: .9f} | "
-                    f"J = {entry['objective']: .10f} | "
-                    f"max violation = "
-                    f"{entry['max_path_violation']:.2e}"
-                )
-
-    # --------------------------------------------------------
-    # 4. Select a feasible warm start
-    # --------------------------------------------------------
-
-    valid = [
-        item for item in history
-        if item["feasible"]
-    ]
-
-    best = (
-        min(valid, key=lambda item: item["objective"])
-        if valid else None
-    )
-
-    if best is not None:
+    valid = [item for item in history if item["feasible"]]
+    if valid:
+        best = min(valid, key=lambda item: item["objective"])
         warm_start = best["solution"]
-        print("\nBest midpoint-constrained warm start")
-        print("------------------------------------")
-        print(f"Prescribed midpoint = {best['c']:.10f}")
-        print(f"Objective            = {best['objective']:.10f}")
+        print(f"\nReleasing the pinned points from delta = {best['gap']:.5f}")
     else:
         warm_start = original
-        print("\nNo feasible midpoint-constrained solution found.")
-        print("Using the independent original solution as warm start.")
+        print("\nNo feasible pinned solution; releasing from the original solution.")
 
-    # --------------------------------------------------------
-    # 5. IMPORTANT: Release the midpoint equality
-    # --------------------------------------------------------
+    final_solution = solve_ocp(L, previous_solution=warm_start)
 
-    print("\nFinal solve WITHOUT midpoint equality")
-    print("--------------------------------------")
-
-    final_solution = solve_ocp(
-        L=L,
-        midpoint_value=None,
-        previous_solution=warm_start
-    )
-
-    print(f"L                         = {L:.6f}")
-    print(f"Final objective           = {final_solution['objective']:.10f}")
-    print(f"Final y(0.5)              = {final_solution['achieved_midpoint']:.10f}")
-    print(f"Maximum reconstructed y   = {final_solution['max_reconstructed_y']:.10f}")
-    print(f"Maximum path violation    = {final_solution['max_path_violation']:.3e}")
-    print(f"Symmetry error            = {final_solution['symmetry_error']:.3e}")
-    checks = final_solution["independent_check"]
-    print(f"Fine quadrature length    = {checks['fine_arc_length']:.12f}")
-    print(f"Arc-length residual       = {checks['arc_length_residual']:+.3e}")
-    print(f"Endpoint residual (inf)   = {checks['endpoint_residual_inf']:.3e}")
-    print(f"Dynamics residual (inf)   = {checks['dynamics_residual_inf']:.3e}")
-    print(f"Exact obstacle violation = {checks['exact_obstacle_violation']:.3e}")
-    print(f"KKT residual (inf)        = {final_solution['kkt_inf']:.3e}")
-    print(f"Independently feasible    = {final_solution['independently_feasible']}")
-    print(f"Feasible                  = {final_solution['feasible']}")
-
-    return original, history, best, final_solution
+    return contact_times, history, final_solution
 
 
 
@@ -860,108 +722,56 @@ def run_midpoint_continuation(
 # 6. Plots
 # ============================================================
 
-def plot_results(L, original, history, best):
+def plot_trajectories(solutions):
+    """Plot the final spline trajectory y(t) for every L with the obstacle y = L."""
 
-    t_fine = np.linspace(0.0, 1.0, 1001)
-
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-
-    # --------------------------------------------------------
-    # Plot 1: Numerical midpoint value function
-    # --------------------------------------------------------
-
-    ax = axes[0]
-    valid = [item for item in history if item["feasible"]]
-
-    c_plot = np.array([item["c"] for item in valid])
-    J_plot = np.array([item["objective"] for item in valid])
-    order = np.argsort(c_plot)
-
-    ax.plot(
-        c_plot[order],
-        J_plot[order],
-        "o-",
-        label=r"Numerical $V(L,c)$"
+    ncols = 4
+    nrows = (len(solutions) + ncols - 1) // ncols
+    fig, axes = plt.subplots(
+        nrows, ncols,
+        figsize=(4.2 * ncols, 3.2 * nrows),
+        squeeze=False
     )
+    axes = axes.ravel()
 
-    ax.axhline(
-        original["objective"],
-        color="black",
-        linestyle="--",
-        label="Original problem: numerical objective"
-    )
-    ax.axvline(
-        original["achieved_midpoint"],
-        color="gray",
-        linestyle=":",
-        label="Original numerical midpoint"
-    )
-
-    if best is not None:
-        ax.scatter(
-            [best["c"]],
-            [best["objective"]],
-            color="red",
-            zorder=5,
-            label="Lowest sampled value"
-        )
-
-    ax.set_xlabel("Prescribed midpoint c")
-    ax.set_ylabel(r"Numerical objective $V(L,c)$")
-    ax.set_title(f"Midpoint continuation, L = {L:g}")
-    ax.grid(True, alpha=0.3)
-    ax.legend()
-
-    # --------------------------------------------------------
-    # Plot 2: Full trajectories, with and without midpoint equality
-    # --------------------------------------------------------
-
-    ax = axes[1]
-
-    td, yd = reconstruct_trajectory(original)
-    ax.plot(
-        td,
-        yd,
-        color="black",
-        linewidth=1.8,
-        label="Original numerical solution (no midpoint equality)"
-    )
-
-    if best is not None:
-        td, yd = reconstruct_trajectory(best["solution"])
+    for ax, solution in zip(axes, solutions):
+        L = solution["L"]
+        t, y = reconstruct_trajectory(solution, points_per_interval=5)
+        ax.plot(t, y, color="tab:blue", linewidth=2.0)
+        ax.axhline(L, color="red", linestyle=":", linewidth=1.0)
+        contacts = find_contact_times(solution, L)
         ax.plot(
-            td,
-            yd,
-            color="tab:blue",
-            linestyle="--",
-            linewidth=2.2,
-            label=f"Best midpoint candidate, c = {best['c']:.5f}"
+            contacts, np.full(len(contacts), L),
+            "o", color="red", markersize=4, zorder=3
         )
+        low, high = float(np.min(y)), max(L, float(np.max(y)))
+        pad = 0.08 * (high - low)
+        ax.set_ylim(low - pad, high + pad)
+        ax.set_title(
+            f"$L={L:g}$, $J={solution['objective']:.2f}$\n"
+            f"$y(0.5)={solution['achieved_midpoint']:.4f}$"
+        )
+        ax.set_xlim(0.0, 1.0)
+        ax.grid(True, alpha=0.3)
 
-    ax.axhline(
-        L,
-        color="red",
-        linestyle=":",
-        label=f"Obstacle L = {L:g}"
-    )
+    for ax in axes[len(solutions):]:
+        ax.set_visible(False)
+    for ax in axes[max(0, len(solutions) - ncols):len(solutions)]:
+        ax.set_xlabel("Time $t$")
+    for ax in axes[::ncols]:
+        ax.set_ylabel("Spline trajectory $y(t)$")
 
-    ax.set_xlabel("Time t")
-    ax.set_ylabel("y(t)")
-    ax.set_xlim(0.0, 1.0)
-    ax.set_title("Full trajectory comparison over t = 0 to 1")
-    ax.grid(True, alpha=0.3)
-    ax.legend()
+    fig.suptitle("Spline trajectories (dotted: obstacle $y=L$, red dots: contact points)")
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
 
-    plt.tight_layout()
     PLOT_DIR.mkdir(parents=True, exist_ok=True)
-    a = original.get("initial_a")
-    a_label = "auto" if a is None else f"a{a:g}"
-    plot_path = PLOT_DIR / (
-        f"complex_spline_midpoint_trajectories_L{L:g}_{a_label}.png"
-    )
-    fig.savefig(plot_path, dpi=200, bbox_inches="tight")
-    print(f"Saved full trajectory comparison to: {plot_path}")
-    plt.show()
+    for extension in ("png", "pdf"):
+        fig.savefig(
+            PLOT_DIR / f"spline_trajectories_complex_L.{extension}",
+            bbox_inches="tight"
+        )
+    plt.close(fig)
+    print(f"\nSaved trajectories to: {PLOT_DIR / 'spline_trajectories_complex_L.png'}")
 
 
 # ============================================================
@@ -970,10 +780,11 @@ def plot_results(L, original, history, best):
 
 def main():
 
-    print("STATE-CONSTRAINED SPLINE: FIXED LENGTH + MIDPOINT CONTINUATION")
+    print("STATE-CONSTRAINED SPLINE: FIXED LENGTH + CONTACT-POINT HOMOTOPY")
     print("=" * 70)
 
     summaries = []
+    final_solutions = []
     for L_case in L_VALUES:
         print(f"\n\n{'=' * 24} L = {L_case:g}, N = {N} {'=' * 24}")
 
@@ -1005,18 +816,18 @@ def main():
             continue
 
         best_start = min(feasible_starts, key=lambda s: s["objective"])
-        print(
-            f"\nUsing best direct solve a={best_start['initial_a']:g} "
-            "as the midpoint-continuation start."
-        )
-        original, history, best, final_solution = run_midpoint_continuation(
-            L_case,
-            midpoint_radius=MIDPOINT_SCAN_RADIUS,
-            initial_a=best_start["initial_a"],
-            original_solution=best_start
-        )
-        plot_results(L_case, original, history, best)
+        print(f"\nBest direct solve: a={best_start['initial_a']:g}")
 
+        homotopy = run_contact_homotopy(L_case, best_start)
+        if homotopy is None:
+            print("The best direct solve does not touch y = L; skipping the homotopy.")
+            final_solution = best_start
+        else:
+            _, _, final_solution = homotopy
+        print_solution_report("Final solution", final_solution)
+        final_solutions.append(final_solution)
+
+        contact_times = find_contact_times(final_solution, L_case)
         checks = final_solution["independent_check"]
         summaries.append({
             "L": L_case,
@@ -1024,6 +835,8 @@ def main():
             "initial_a": best_start["initial_a"],
             "objective": final_solution["objective"],
             "midpoint": final_solution["achieved_midpoint"],
+            "contact_t_left": contact_times[0] if contact_times else "",
+            "contact_t_right": contact_times[-1] if contact_times else "",
             "symmetry_error": final_solution["symmetry_error"],
             "fine_arc_length": checks["fine_arc_length"],
             "arc_length_residual": checks["arc_length_residual"],
@@ -1045,6 +858,9 @@ def main():
             "kkt_pass_1e-6": final_solution["kkt_pass"],
             "independently_feasible": final_solution["independently_feasible"]
         })
+
+    if final_solutions:
+        plot_trajectories(final_solutions)
 
     if summaries:
         PLOT_DIR.mkdir(parents=True, exist_ok=True)

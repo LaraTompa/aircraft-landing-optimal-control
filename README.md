@@ -21,8 +21,7 @@ pip install -r requirements.txt
 │   ├── README.md        # Reproduction steps and expected outputs
 │   └── spline/
 │       ├── solve_spline_problem.py
-│       ├── solve_complex_spline_problem.py
-│       └── spline_plots.py     # Thesis figures and comparison plots
+│       └── solve_complex_spline_problem.py
 ├── src/
 │   ├── aircraft_optimal_control/
 │   │   ├── config/      # YAML loading and validation
@@ -72,6 +71,8 @@ The landing problem uses a fixed 65-second duration, an initial airspeed of 95 m
 
 The landing script reads `configs/experiments/baseline_pointmass_simple.yaml`, solves the squared-thrust and linear-thrust objectives on the same 100-interval problem, and warm-starts the second solve from the first. It writes `solutions.npz`, `metadata.json`, and three PNGs under `results/baseline_point_mass_gaussian/`; the PNGs are named `squared_thrust_solution.png`, `linear_thrust_solution.png`, and `wind_field.png`. It also opens the solution plots and a following-view animation at approximately 5x real time. The animation uses the optimized flight-path angle as its pitch approximation. The point-mass model does not calculate aircraft pitch or wheel position, so these are visualization assumptions, not optimized aircraft attitudes or validated gear geometry.
 
+For a like-for-like Gaussian-wind minimax case using the Airbus point-mass model and the abort-landing problem, run `python land_airplane.py gaussian_minimax_pointmass.yaml`. This writes the minimax solution and wind-field plots under `results/gaussian_minimax_pointmass/`.
+
 ### Angle-of-attack aircraft model (adaptation from [2])
 
 `PointMassAircraft` implements the five-state model `[x, h, V, gamma, alpha]` with scalar control `alpha_dot`. It uses the configured quadratic thrust polynomial and power ramp, quadratic drag polar, and piecewise lift polar. The original four-state/two-control dynamics remain available as `LegacyPointMassAircraft` (`dynamics.model: legacy_point_mass`) for the existing baseline experiment. The OCP builder takes dimensions, state/control indices, bounds and initial guesses from the selected model/problem config. Select with `create_aircraft_model("point_mass", ...)` or `create_aircraft_model("legacy_point_mass", ...)`; configure the paper model with `PointMassAircraftConfig` loaded by `load_point_mass_aircraft_config(...)`.
@@ -109,6 +110,12 @@ After the last touch point (t ≈ 26 s) the minimax cost is flat, so the tail is
 ### Two-scenario robust problem and validation
 
 `python land_airplane.py two_scenario_minimax.yaml` solves two copies of the point-mass dynamics (wind `paper_windshear.yaml` with ν=1.0 and `paper_windshear_nu0_9.yaml` with ν=0.9). Both start from the same initial state and share one control u(t). It maximises min_t (h₁+h₂) subject to hᵢ ≥ 0.9·h₀, where h₀ = 114.449 m is the worst-case altitude of the single-scenario minimax run `baseline_pointmass.yaml`, read from its `metadata.json`. Run that baseline first. The single-scenario experiments are unchanged.
+
+After running both the baseline and two-scenario experiments, run `python scripts/analyze_two_scenario.py` to propagate their saved controls through both wind fields and solve a four-point altitude-floor sensitivity study. Outputs, including node-wise summaries, sensitivity trajectories, and plots, are written to `results/two_scenario_analysis/`. The baseline and two-scenario optimization problems have different terminal constraints; the control comparison does not isolate sharing control from that difference.
+
+For the multiple-scenario extension, run `python multiple_scenario_problem.py` after producing the single-scenario minimax baseline metadata and solution. Edit `SCENARIO_COUNTS` at the start of the script to choose the scenario counts (default 5, 7, 9, 11), or override them with, for example, `python multiple_scenario_problem.py --counts 20 40 60`. Each case uses equally weighted, evenly spaced wind intensities from 0.9 to 1.0, one shared control, and maximizes the minimum **mean** altitude subject to the 0.9·h₀ floor for each scenario. This is a deterministic discretization of the uniform intensity range, not a random-sampling uncertainty analysis. The objective and floor are enforced at shooting nodes, not continuously between nodes. Solutions, timing metadata, altitude overlays and comparisons against the baseline control are saved under `results/multiple_scenario_minimax/n_<count>/`. Per-case total wall time covers model/problem construction, initialization, solving, solution extraction and output generation; it excludes shared configuration loading and the final metadata write. As above, the baseline and shared-control problems have different terminal constraints.
+
+For larger cases, `--no-expand` keeps the CasADi solver graph unexpanded to reduce memory requirements; results are saved separately under `results/multiple_scenario_minimax_no_expand/`. Compare timings only between runs using the same solver settings.
 
 | Experiment | Mesh | Result |
 |---|---|---|
