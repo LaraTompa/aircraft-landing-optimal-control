@@ -16,15 +16,30 @@ N = 200                 # Must be even: t = 0.5 must be a mesh node
 L = 0.05                # State constraint y(t) <= L
 # The best solution touches y = L only for L < ~0.019 (dip) and ~1.04 < L < ~1.12 (arch)
 L_VALUES = (0.01, 0.015, 0.05, 0.5, 1.0, 1.03, 1.04, 1.05, 1.06, 1.08, 1.1, 1.5, 2.0)
+# Finer sweep across the 1.03-1.04 transition region, plotted separately.
+L_TRANSITION_VALUES = (1.030, 1.032, 1.034, 1.036, 1.038, 1.040)
 C = 2.5
 initial_a_values = [-21.2823, 13.8801, -15.0, -30.0, -40.0]
 IPOPT_TOL = 1e-10
 
 # Contact-point homotopy: at the left/right contact times the state is pinned
-# to y = L - delta and delta is continued from 0 up to CONTACT_GAP_MAX.
+# to y = L - delta and delta is continued adaptively from 0 up to
+#     delta_max = min(CONTACT_GAP_KAPPA * L, CONTACT_GAP_CAP).
+# The relative term scales the exploration with L; the absolute cap keeps
+# large-L cases inside the feasible range. These values were chosen from a
+# numerical sweep of the largest feasible delta per L: the dip branch (small
+# L) stays feasible past 0.8*L, while the binding arch-branch edge near
+# L=1.04 caps near 0.10*L, so kappa=0.10 with a 0.05 absolute cap stays
+# inside the feasible region on every tested branch.
 CONTACT_TOL = 1e-6      # A point touches the boundary if y >= L - CONTACT_TOL
-CONTACT_GAP_MAX = 0.05
-N_CONTACT_GAPS = 11
+CONTACT_GAP_KAPPA = 0.10
+CONTACT_GAP_CAP = 0.05
+
+# Adaptive continuation in delta: start from this increment, accept a gap on a
+# feasible solve, and halve the increment on failure, retrying from the last
+# successful solution. Stop once the increment falls below the minimum.
+CONTACT_GAP_STEP_INIT = 0.1   # as a fraction of delta_max
+CONTACT_GAP_STEP_MIN = 1e-3   # as a fraction of delta_max
 
 # Interior points at which the state constraint is enforced
 PATH_SAMPLES = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
@@ -642,20 +657,35 @@ def print_solution_report(title, solution):
     print(f"Independently feasible   = {solution['independently_feasible']}")
 
 
+def contact_gap_max(L):
+    """Maximum contact gap delta_max = min(kappa * L, cap)."""
+    return min(CONTACT_GAP_KAPPA * float(L), CONTACT_GAP_CAP)
+
+
 def run_contact_homotopy(
     L,
     original,
-    n_gaps=N_CONTACT_GAPS,
-    max_gap=CONTACT_GAP_MAX
+    kappa=CONTACT_GAP_KAPPA,
+    cap=CONTACT_GAP_CAP,
+    step_init=CONTACT_GAP_STEP_INIT,
+    step_min=CONTACT_GAP_STEP_MIN
 ):
     """
-    Homotopy in the left and right contact points of a solution.
+    Adaptive homotopy in the left and right contact points of a solution.
 
     The state at the contact times of `original` is pinned to y = L - delta
-    and delta is continued from 0 to max_gap, warm-starting every solve from
-    the previous one. Every solve retains the fixed arc-length constraint.
-    The lowest-cost feasible pinned solution seeds the final solve without
-    the pinning equalities.
+    and delta is continued from 0 up to delta_max = min(kappa * L, cap). The
+    initial pinned problem is first solved at delta = 0 to establish the
+    continuation starting point; delta is then increased by an adaptive
+    scheme: attempt the next gap, accept it and advance on a feasible solve,
+    otherwise halve the increment and retry from the last successful solution.
+    The continuation stops once delta_max is reached or the increment falls
+    below step_min * delta_max.
+
+    Each attempt warm-starts from the last successfully reached (largest-gap)
+    pinned solution so the solver follows the continuation branch. Every solve
+    retains the fixed arc-length constraint. The last successful pinned
+    solution seeds the final solve without the pinning equalities.
 
     Returns None if `original` does not touch y = L, otherwise
     (contact_times, history, final_solution).
@@ -668,51 +698,114 @@ def run_contact_homotopy(
     if not contact_times:
         return None
 
+    max_gap = min(float(kappa) * float(L), float(cap))
+    step = step_init * max_gap
+    min_step = step_min * max_gap
+
     print(
         "\nContact-point homotopy at t = "
         + ", ".join(f"{t:.5f}" for t in contact_times)
     )
+    print(
+        f"delta_max = min({kappa:g}*L, {cap:g}) = {max_gap:.6f}, "
+        f"initial step = {step:.6f}"
+    )
     print("-----------------------------------------")
 
     history = []
-    previous = original
+    last_success = original    # last successfully reached pinned (or seed) solution
+    reached_gap = 0.0          # largest delta actually reached
 
-    for gap in np.linspace(0.0, max_gap, n_gaps):
+    # Solve the initial pinned problem at delta = 0 before increasing the gap.
+    # This establishes the continuation starting point rigorously and
+    # separates a failed initial pinned solve from a later branch limitation.
+    try:
+        initial_pinned = solve_ocp(
+            L,
+            contact_times=contact_times,
+            contact_gap=0.0,
+            previous_solution=original
+        )
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"Initial pinned solve at delta = 0 failed: {exc}"
+        )
+    if not (
+        initial_pinned["feasible"]
+        and initial_pinned["independently_feasible"]
+    ):
+        raise RuntimeError(
+            "Initial pinned solve at delta = 0 failed independent "
+            "feasibility checks."
+        )
+    last_success = initial_pinned
+    history.append({
+        "gap": 0.0,
+        "objective": initial_pinned["objective"],
+        "solution": initial_pinned,
+        "feasible": True
+    })
+    print(
+        f"delta = {0.0:.6f} | J = {initial_pinned['objective']:.10f} | "
+        f"max y = {initial_pinned['max_reconstructed_y']:.8f} | accepted"
+    )
+
+    while reached_gap < max_gap - 1e-15 and step >= min_step:
+        gap = min(reached_gap + step, max_gap)
+
         try:
             solution = solve_ocp(
                 L,
                 contact_times=contact_times,
                 contact_gap=float(gap),
-                previous_solution=previous
+                previous_solution=last_success
             )
+            feasible = solution["feasible"] and solution["independently_feasible"]
+            failure = None
         except RuntimeError as exc:
-            print(f"delta = {gap:.5f} | FAILED: {exc}")
-            continue
+            solution = None
+            feasible = False
+            failure = str(exc)
 
-        previous = solution
-        feasible = solution["feasible"] and solution["independently_feasible"]
-        history.append({
-            "gap": float(gap),
-            "objective": solution["objective"],
-            "solution": solution,
-            "feasible": feasible
-        })
-        print(
-            f"delta = {gap:.5f} | J = {solution['objective']:.10f} | "
-            f"max y = {solution['max_reconstructed_y']:.8f} | "
-            f"feasible = {feasible}"
-        )
+        if feasible:
+            last_success = solution
+            reached_gap = gap
+            history.append({
+                "gap": float(gap),
+                "objective": solution["objective"],
+                "solution": solution,
+                "feasible": True
+            })
+            print(
+                f"delta = {gap:.6f} | J = {solution['objective']:.10f} | "
+                f"max y = {solution['max_reconstructed_y']:.8f} | accepted"
+            )
+        else:
+            reason = failure if failure is not None else "infeasible solve"
+            step *= 0.5
+            print(
+                f"delta = {gap:.6f} | REJECTED ({reason}); "
+                f"reducing step to {step:.6f}"
+            )
 
-    valid = [item for item in history if item["feasible"]]
-    if valid:
-        best = min(valid, key=lambda item: item["objective"])
-        warm_start = best["solution"]
-        print(f"\nReleasing the pinned points from delta = {best['gap']:.5f}")
-    else:
-        warm_start = original
-        print("\nNo feasible pinned solution; releasing from the original solution.")
+    # Follow the branch: release the pins from the last successfully reached
+    # (largest-gap) pinned solution. The delta = 0 solve always succeeds here
+    # (it raises otherwise), so the continuation has a valid starting point.
+    warm_start = last_success
+    print(
+        f"\nReleasing the pinned points from the last reached "
+        f"delta = {reached_gap:.6f}"
+    )
 
     final_solution = solve_ocp(L, previous_solution=warm_start)
+
+    if not (
+        final_solution["feasible"]
+        and final_solution["independently_feasible"]
+    ):
+        raise RuntimeError(
+            "Final unpinned solution failed independent feasibility checks."
+        )
 
     return contact_times, history, final_solution
 
@@ -722,7 +815,11 @@ def run_contact_homotopy(
 # 6. Plots
 # ============================================================
 
-def plot_trajectories(solutions):
+def plot_trajectories(
+    solutions,
+    filename="spline_trajectories_complex_L",
+    suptitle="Spline trajectories (dotted: obstacle $y=L$, red dots: contact points)"
+):
     """Plot the final spline trajectory y(t) for every L with the obstacle y = L."""
 
     ncols = 4
@@ -748,8 +845,7 @@ def plot_trajectories(solutions):
         pad = 0.08 * (high - low)
         ax.set_ylim(low - pad, high + pad)
         ax.set_title(
-            f"$L={L:g}$, $J={solution['objective']:.2f}$\n"
-            f"$y(0.5)={solution['achieved_midpoint']:.4f}$"
+            f"$L={L:g}$, $J={solution['objective']:.2f}$"
         )
         ax.set_xlim(0.0, 1.0)
         ax.grid(True, alpha=0.3)
@@ -761,22 +857,102 @@ def plot_trajectories(solutions):
     for ax in axes[::ncols]:
         ax.set_ylabel("Spline trajectory $y(t)$")
 
-    fig.suptitle("Spline trajectories (dotted: obstacle $y=L$, red dots: contact points)")
+    fig.suptitle(suptitle)
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
 
     PLOT_DIR.mkdir(parents=True, exist_ok=True)
     for extension in ("png", "pdf"):
         fig.savefig(
-            PLOT_DIR / f"spline_trajectories_complex_L.{extension}",
+            PLOT_DIR / f"{filename}.{extension}",
             bbox_inches="tight"
         )
     plt.close(fig)
-    print(f"\nSaved trajectories to: {PLOT_DIR / 'spline_trajectories_complex_L.png'}")
+    print(f"\nSaved trajectories to: {PLOT_DIR / f'{filename}.png'}")
 
 
 # ============================================================
 # 7. Main
 # ============================================================
+
+def solve_for_L(L_case):
+    """Solve the fixed-length problem at a single L.
+
+    Solve directly from every seed in `initial_a_values`, keep the best
+    verified solution, and run the contact-point homotopy if it touches the
+    obstacle. Returns (final_solution, best_start), or None if no feasible
+    direct solve exists.
+    """
+    print(f"\n\n{'=' * 24} L = {L_case:g}, N = {N} {'=' * 24}")
+
+    initial_solutions = []
+    for a in initial_a_values:
+        try:
+            solution = solve_ocp(L=L_case, initial_a=a)
+        except RuntimeError as exc:
+            print(f"Initial guess a={a:g} failed: {exc}")
+            continue
+
+        initial_solutions.append(solution)
+        checks = solution["independent_check"]
+        print(
+            f"Initial a={a: .6f} | J={solution['objective']:.9f} | "
+            f"sym={solution['symmetry_error']:.2e} | "
+            f"arc err={checks['arc_length_residual']:+.2e} | "
+            f"max y={checks['exact_max_y']:.8f} | "
+            f"KKT={solution['kkt_inf']:.2e} | "
+            f"feasible={solution['feasible'] and solution['independently_feasible']}"
+        )
+
+    feasible_starts = [
+        s for s in initial_solutions
+        if s["feasible"] and s["independently_feasible"]
+    ]
+    if not feasible_starts:
+        print(f"No independently feasible initial solve found for L={L_case:g}; skipping.")
+        return None
+
+    best_start = min(feasible_starts, key=lambda s: s["objective"])
+    print(f"\nBest direct solve: a={best_start['initial_a']:g}")
+
+    homotopy = run_contact_homotopy(L_case, best_start)
+    if homotopy is None:
+        print("The best direct solve does not touch y = L; skipping the homotopy.")
+        final_solution = best_start
+    else:
+        _, _, final_solution = homotopy
+    print_solution_report("Final solution", final_solution)
+    return final_solution, best_start
+
+
+def transition_study(l_values=L_TRANSITION_VALUES):
+    """Finer check of the arch transition region.
+
+    Runs the full solve-and-homotopy pipeline for each L in `l_values` and
+    saves a separate trajectory figure so the transition can be inspected at
+    a finer L resolution than the main study.
+    """
+    print("\n\nTRANSITION STUDY: FINER SWEEP OF THE ARCH REGION")
+    print("=" * 70)
+
+    solutions = []
+    for L_case in l_values:
+        result = solve_for_L(L_case)
+        if result is None:
+            continue
+        final_solution, _ = result
+        solutions.append(final_solution)
+
+    if solutions:
+        plot_trajectories(
+            solutions,
+            filename="spline_trajectories_transition_L",
+            suptitle=(
+                "Transition sweep (dotted: obstacle $y=L$, "
+                "red dots: contact points)"
+            )
+        )
+    return solutions
+
 
 def main():
 
@@ -786,45 +962,10 @@ def main():
     summaries = []
     final_solutions = []
     for L_case in L_VALUES:
-        print(f"\n\n{'=' * 24} L = {L_case:g}, N = {N} {'=' * 24}")
-
-        initial_solutions = []
-        for a in initial_a_values:
-            try:
-                solution = solve_ocp(L=L_case, initial_a=a)
-            except RuntimeError as exc:
-                print(f"Initial guess a={a:g} failed: {exc}")
-                continue
-
-            initial_solutions.append(solution)
-            checks = solution["independent_check"]
-            print(
-                f"Initial a={a: .6f} | J={solution['objective']:.9f} | "
-                f"sym={solution['symmetry_error']:.2e} | "
-                f"arc err={checks['arc_length_residual']:+.2e} | "
-                f"max y={checks['exact_max_y']:.8f} | "
-                f"KKT={solution['kkt_inf']:.2e} | "
-                f"feasible={solution['feasible'] and solution['independently_feasible']}"
-            )
-
-        feasible_starts = [
-            s for s in initial_solutions
-            if s["feasible"] and s["independently_feasible"]
-        ]
-        if not feasible_starts:
-            print(f"No independently feasible initial solve found for L={L_case:g}; skipping.")
+        result = solve_for_L(L_case)
+        if result is None:
             continue
-
-        best_start = min(feasible_starts, key=lambda s: s["objective"])
-        print(f"\nBest direct solve: a={best_start['initial_a']:g}")
-
-        homotopy = run_contact_homotopy(L_case, best_start)
-        if homotopy is None:
-            print("The best direct solve does not touch y = L; skipping the homotopy.")
-            final_solution = best_start
-        else:
-            _, _, final_solution = homotopy
-        print_solution_report("Final solution", final_solution)
+        final_solution, best_start = result
         final_solutions.append(final_solution)
 
         contact_times = find_contact_times(final_solution, L_case)
@@ -874,3 +1015,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    transition_study()
